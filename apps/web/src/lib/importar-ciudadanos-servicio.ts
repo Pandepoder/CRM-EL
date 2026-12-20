@@ -12,13 +12,16 @@ import {
   ESPERA_ENTRE_BUSQUEDAS_MS,
   RENGLONES_POR_TANDA,
   UBICACIONES_POR_HORA,
+  claveDeRenglon,
   coordenadasDelRenglon,
   esCorreo,
+  extraerTelefonos,
   fechaDelRenglon,
+  limpiarColonia,
+  limpiarValorOpcional,
   nombreDelRenglon,
-  repetidosEnElArchivo,
+  repetidosConHoja,
   seccionDelRenglon,
-  telefonoDeDiezDigitos,
   type CampoImportable,
   type RenglonDelArchivo
 } from "@/lib/importar-ciudadanos";
@@ -29,20 +32,27 @@ import { checkRateLimit } from "@/lib/rate-limit";
 import { registrarError } from "@/lib/registro";
 import { ubicarEnSeccion } from "@/lib/sections-geo-cache";
 import { ciudadanosConLosTelefonos } from "@/lib/telefono-repetido";
+import {
+  construirUtilidadDesdeExcel,
+  resumenInicialDeImportacion,
+  type UtilidadPreparada
+} from "@/lib/utilidades-ciudadano";
+import { registrarUtilidadDesdeImportacion } from "@/lib/utilidades-ciudadano-servicio";
 
 /**
  * Importar ciudadanos desde un Excel (`/crm/importar`). La pantalla lee el archivo y manda los renglones; aquí
- * se revisan (sin guardar nada), se guardan en tandas y, a quien solo trae domicilio, se le busca en el mapa.
+ * se revisan (sin guardar nada), se guardan en tandas y, a quien trae domicilio sin punto, se le busca en el mapa.
  *
  * - **Quién:** solo administración. El maestro importa a cualquier municipio; un administrador municipal, solo
- *   al suyo (un renglón de otro municipio es un error del renglón). Decisión del dueño, 2026-11-21.
- * - **Cada renglón** trae nombre, teléfono (diez dígitos) y calle. Se guarda con el alta de siempre
- *   (`registrarCiudadano`): mismo cifrado, misma huella de teléfono, misma auditoría por persona.
+ *   al suyo (un renglón de otro municipio es un error del renglón).
+ * - **Cada renglón** requiere nombre y al menos teléfono (10 dígitos) o domicilio. Si trae columnas de apoyo
+ *   (tinacos u otros objetos), se guardan tanto en la nota inicial como en `contact_utilities`.
  * - **Repetidos:** el teléfono que ya está en el padrón o dos veces en el archivo no se guarda. Solo se dice de
- *   quién es la ficha si quien importa puede abrirla, como en el alta.
+ *   quién es la ficha si quien importa puede abrirla, como en el alta. Quien llega sin teléfono se avisa que no
+ *   puede verificarse contra repetidos.
  * - **Ubicación:** con latitud y longitud, en su punto (y la sección sale del punto); con sección, en el centro
- *   de su sección; a todo el que no trae su punto se le busca después el domicilio en OpenStreetMap, despacio
- *   (`ubicarPorDomicilio`).
+ *   de su sección; a todo el que trae calle sin su punto se le busca después en OpenStreetMap (`ubicarPorDomicilio`).
+ *   Quien llega sin calle ni sección queda en «Sin ubicación» sin gastar búsquedas.
  * - **Auditoría:** cada revisión y cada tanda guardada, solo con números (nunca nombres ni teléfonos).
  */
 
@@ -119,17 +129,18 @@ async function seccionesDe(renglones: readonly RenglonDelArchivo[]): Promise<Map
   return new Map(filas.map((f) => [f.num, f]));
 }
 
-export type Ubicacion = "punto" | "seccion" | "domicilio";
+export type Ubicacion = "punto" | "seccion" | "domicilio" | "sin_ubicacion";
 
 type Preparado = {
   renglon: number;
+  hoja?: string | undefined;
   firstName: string;
   lastName: string;
   maternalLastName: string;
   displayName: string;
-  telefono: string;
+  telefono: string | null;
   correo: string | undefined;
-  calle: string;
+  calle: string | undefined;
   numero: string | undefined;
   colonia: string | undefined;
   municipio: string;
@@ -139,45 +150,97 @@ type Preparado = {
   lng: number | null;
   nacimiento: { dia: number; mes: number; anio: number } | null;
   nota: string | undefined;
+  utilidad: UtilidadPreparada | null;
   ubicacion: Ubicacion;
+  porUbicar: boolean;
 };
 
 type Falla = { ok: false; motivo: string; campo: CampoImportable };
 const falla = (campo: CampoImportable, motivo: string): Falla => ({ ok: false, motivo, campo });
 
+/**
+ * Detecta un municipio de Jalisco cuando viene escrito al final del domicilio o en la colonia
+ * («JUAREZ #123 COL. CENTRO EN ZAPOPAN», «CENTRO, TONALA» o colonia «GUADALAJARA»).
+ * Nunca adivina sobre nombres de calle como «Calle Tequila 123».
+ */
+export function extraerMunicipioDeTexto(
+  calle: string | undefined,
+  colonia: string | undefined
+): { municipio: string | null; calle: string | undefined; colonia: string | undefined } {
+  if (colonia) {
+    const exacto = buscarMunicipio(colonia);
+    if (exacto) return { municipio: exacto.name, calle, colonia: undefined };
+
+    const mCol = /^(.*?)(?:,|\s+en)\s+([a-zA-ZáéíóúñÁÉÍÓÚÑ\s]{3,40})$/i.exec(colonia);
+    if (mCol) {
+      const resuelto = buscarMunicipio(mCol[2])?.name ?? resolverMunicipio(mCol[2]);
+      if (resuelto) {
+        const resto = mCol[1]?.trim().replace(/[,\s]+$/, "") || undefined;
+        return { municipio: resuelto, calle, colonia: resto };
+      }
+    }
+  }
+
+  if (calle) {
+    const mCalle = /^(.*?)(?:,|\s+en)\s+([a-zA-ZáéíóúñÁÉÍÓÚÑ\s]{3,40})$/i.exec(calle);
+    if (mCalle) {
+      const resuelto = buscarMunicipio(mCalle[2])?.name ?? resolverMunicipio(mCalle[2]);
+      if (resuelto) {
+        const resto = mCalle[1]?.trim().replace(/[,\s]+$/, "") || undefined;
+        return { municipio: resuelto, calle: resto || calle, colonia };
+      }
+    }
+  }
+
+  return { municipio: null, calle, colonia };
+}
+
 /** Nombre y teléfono: lo primero que se revisa, porque con el teléfono se buscan los repetidos. */
-function nombreYTelefono(r: RenglonDelArchivo): { ok: true; nombre: ReturnType<typeof nombreDelRenglon>; telefono: string } | Falla {
+function nombreYTelefono(
+  r: RenglonDelArchivo
+): { ok: true; nombre: ReturnType<typeof nombreDelRenglon>; telefono: string | null; telefonosAdicionales: string[] } | Falla {
   const nombre = nombreDelRenglon(r.datos);
   if (!nombre.displayName) return falla("nombre", "Falta el nombre.");
   // El mismo tope que el alta (`displayNameMaxLength`): si no, la vista previa diría «listo» y el guardado fallaría.
   if (nombre.displayName.replace(/\s+/g, " ").length > displayNameMaxLength) {
     return falla("nombre", `El nombre completo es muy largo: hasta ${displayNameMaxLength} letras.`);
   }
-  if (!r.datos.telefono) return falla("telefono", "Falta el teléfono.");
-  const telefono = telefonoDeDiezDigitos(r.datos.telefono);
-  if (!telefono) return falla("telefono", "El teléfono debe tener 10 dígitos.");
-  return { ok: true, nombre, telefono };
+  const telBruto = limpiarValorOpcional(r.datos.telefono);
+  if (!telBruto) return { ok: true, nombre, telefono: null, telefonosAdicionales: [] };
+  const { principal, adicionales } = extraerTelefonos(telBruto);
+  if (!principal) return falla("telefono", "El teléfono debe tener 10 dígitos.");
+  return { ok: true, nombre, telefono: principal, telefonosAdicionales: adicionales };
 }
 
 /** Todo lo demás de un renglón, con el territorio ya resuelto. */
 async function prepararRenglon(
   r: RenglonDelArchivo,
-  base: { nombre: ReturnType<typeof nombreDelRenglon>; telefono: string },
+  base: { nombre: ReturnType<typeof nombreDelRenglon>; telefono: string | null; telefonosAdicionales: string[] },
   ctx: ContextoDeImportacion,
   opciones: OpcionesResueltas,
   secciones: Map<number, SeccionConocida>
 ): Promise<{ ok: true; p: Preparado } | Falla> {
   const d = r.datos;
-  if (!d.calle) return falla("calle", "Falta la calle del domicilio.");
+  const calleLimpia = limpiarValorOpcional(d.calle);
+  const numeroLimpio = limpiarValorOpcional(d.numero);
+  const coloniaLimpia = limpiarColonia(d.colonia);
+  const correoLimpio = limpiarValorOpcional(d.correo);
+
+  if (!base.telefono && !calleLimpia) {
+    return falla("telefono", "Falta teléfono o domicilio (se necesita al menos uno).");
+  }
+
   // Los topes del alta (`POST /api/crm/contacts`).
-  if (d.numero && d.numero.length > 40) return falla("numero", "El número de la casa es muy largo: hasta 40 letras.");
-  if (d.colonia && d.colonia.length > 150) return falla("colonia", "La colonia es muy larga: hasta 150 letras.");
-  if (d.correo && !esCorreo(d.correo)) return falla("correo", "El correo no es válido.");
+  if (numeroLimpio && numeroLimpio.length > 40) return falla("numero", "El número de la casa es muy largo: hasta 40 letras.");
+  if (coloniaLimpia && coloniaLimpia.length > 150) return falla("colonia", "La colonia es muy larga: hasta 150 letras.");
+  if (correoLimpio && !esCorreo(correoLimpio)) return falla("correo", "El correo no es válido.");
   const nacimiento = fechaDelRenglon(d.nacimiento);
   if (nacimiento === "invalida") return falla("nacimiento", "La fecha de nacimiento no es válida. Escríbela como día/mes/año.");
 
+  const detectado = !d.municipio ? extraerMunicipioDeTexto(calleLimpia, coloniaLimpia) : { municipio: null, calle: calleLimpia, colonia: coloniaLimpia };
+
   // «Tlaquepaque» es «San Pedro Tlaquepaque» para el INE; ante la duda («Ixtlahuacán»), no se adivina.
-  const municipioEscrito = d.municipio ? buscarMunicipio(d.municipio)?.name ?? resolverMunicipio(d.municipio) : null;
+  const municipioEscrito = d.municipio ? buscarMunicipio(d.municipio)?.name ?? resolverMunicipio(d.municipio) : detectado.municipio;
   if (d.municipio && !municipioEscrito) return falla("municipio", `«${d.municipio}» no es un municipio de Jalisco.`);
 
   const num = seccionDelRenglon(d.seccion);
@@ -209,36 +272,67 @@ async function prepararRenglon(
     return falla("municipio", `Esta persona es de ${municipio} y tú administras ${ctx.municipioPropio}.`);
   }
 
+  const utilidad = construirUtilidadDesdeExcel(d, r.hoja);
+  const nota = resumenInicialDeImportacion({ utilidad, nota: d.nota, telefonosAdicionales: base.telefonosAdicionales });
+  const calleFinal = detectado.calle;
+  const coloniaFinal = detectado.colonia;
+  const ubicacion: Ubicacion = punto ? "punto" : seccion ? "seccion" : calleFinal ? "domicilio" : "sin_ubicacion";
+  const porUbicar = Boolean(!punto && calleFinal);
+
   return {
     ok: true,
     p: {
       renglon: r.renglon,
+      hoja: r.hoja,
       ...base.nombre,
       telefono: base.telefono,
-      correo: d.correo,
-      calle: d.calle,
-      numero: d.numero,
-      colonia: d.colonia,
+      correo: correoLimpio,
+      calle: calleFinal,
+      numero: numeroLimpio,
+      colonia: coloniaFinal,
       municipio,
       seccionId: seccion?.id ?? null,
       seccionNum: seccion?.num ?? null,
       lat: punto ? punto.lat : null,
       lng: punto ? punto.lng : null,
       nacimiento,
-      nota: d.nota,
-      ubicacion: punto ? "punto" : seccion ? "seccion" : "domicilio"
+      nota,
+      utilidad,
+      ubicacion,
+      porUbicar
     }
   };
 }
 
 export type RenglonRevisado =
-  | { renglon: number; estado: "listo"; ubicacion: Ubicacion; municipio: string; seccion: number | null }
-  | { renglon: number; estado: "repetido"; motivo: string; contactoExistenteId?: string | undefined }
-  | { renglon: number; estado: "error"; motivo: string; campo: CampoImportable };
+  | {
+      renglon: number;
+      hoja?: string | undefined;
+      estado: "listo";
+      ubicacion: Ubicacion;
+      municipio: string;
+      seccion: number | null;
+      sinTelefono?: boolean | undefined;
+      utilidad?: string | undefined;
+    }
+  | { renglon: number; hoja?: string | undefined; estado: "repetido"; motivo: string; contactoExistenteId?: string | undefined }
+  | { renglon: number; hoja?: string | undefined; estado: "error"; motivo: string; campo: CampoImportable };
 
 export type Resumen = { renglones: number; listos: number; repetidos: number; errores: number; porUbicar: number };
 
 const YA_REGISTRADO = "Ya está registrado en el CRM con ese teléfono.";
+
+function motivoRepetidoEnArchivo(primero: { renglon: number; hoja?: string | undefined }, actualHoja?: string): string {
+  if (primero.hoja && primero.hoja !== actualHoja) {
+    return `El mismo teléfono está en «${primero.hoja}», renglón ${primero.renglon}.`;
+  }
+  return `El mismo teléfono está en el renglón ${primero.renglon}.`;
+}
+
+function resumenUtilidadCorto(u: UtilidadPreparada | null): string | undefined {
+  if (!u) return undefined;
+  return u.quantity && u.quantity > 1 ? `${u.itemName} × ${u.quantity}` : u.itemName;
+}
 
 /**
  * La vista previa: qué pasaría con cada renglón, sin guardar nada. Lo que responde no trae nada de las fichas
@@ -253,40 +347,67 @@ export async function revisarImportacion(
   const resueltas = await resolverOpciones(ctx, o);
   if (!resueltas.ok) return resueltas;
 
-  const enElArchivo = repetidosEnElArchivo(renglones);
+  const enElArchivo = repetidosConHoja(renglones);
   const bases = renglones.map((r) => nombreYTelefono(r));
-  const enElPadron = await ciudadanosConLosTelefonos(bases.flatMap((b) => (b.ok ? [b.telefono] : [])));
+  const enElPadron = await ciudadanosConLosTelefonos(bases.flatMap((b) => (b.ok && b.telefono ? [b.telefono] : [])));
   const secciones = await seccionesDe(renglones);
   const visibles = new Map<string, boolean>();
 
   const revisados: RenglonRevisado[] = [];
+  const porUbicarFlags: boolean[] = [];
+
   for (const [i, r] of renglones.entries()) {
+    const prefijoHoja = r.hoja ? { hoja: r.hoja } : {};
     const base = bases[i]!;
     if (!base.ok) {
-      revisados.push({ renglon: r.renglon, estado: "error", motivo: base.motivo, campo: base.campo });
+      revisados.push({ renglon: r.renglon, ...prefijoHoja, estado: "error", motivo: base.motivo, campo: base.campo });
+      porUbicarFlags.push(false);
       continue;
     }
     // Un repetido no se guarda: se dice antes que cualquier otro error, para no pedir que se corrija.
-    const primero = enElArchivo.get(r.renglon);
+    const primero = enElArchivo.get(claveDeRenglon(r));
     if (primero !== undefined) {
-      revisados.push({ renglon: r.renglon, estado: "repetido", motivo: `El mismo teléfono está en el renglón ${primero}.` });
+      revisados.push({ renglon: r.renglon, ...prefijoHoja, estado: "repetido", motivo: motivoRepetidoEnArchivo(primero, r.hoja) });
+      porUbicarFlags.push(false);
       continue;
     }
-    const existente = enElPadron.get(base.telefono);
-    if (existente) {
-      if (!visibles.has(existente)) visibles.set(existente, await veCiudadano(ctx.alcance, existente));
-      revisados.push({ renglon: r.renglon, estado: "repetido", motivo: YA_REGISTRADO, contactoExistenteId: visibles.get(existente) ? existente : undefined });
-      continue;
+    if (base.telefono) {
+      const existente = enElPadron.get(base.telefono);
+      if (existente) {
+        if (!visibles.has(existente)) visibles.set(existente, await veCiudadano(ctx.alcance, existente));
+        revisados.push({
+          renglon: r.renglon,
+          ...prefijoHoja,
+          estado: "repetido",
+          motivo: YA_REGISTRADO,
+          contactoExistenteId: visibles.get(existente) ? existente : undefined
+        });
+        porUbicarFlags.push(false);
+        continue;
+      }
     }
     const preparado = await prepararRenglon(r, base, ctx, resueltas.opciones, secciones);
-    revisados.push(
-      preparado.ok
-        ? { renglon: r.renglon, estado: "listo", ubicacion: preparado.p.ubicacion, municipio: preparado.p.municipio, seccion: preparado.p.seccionNum }
-        : { renglon: r.renglon, estado: "error", motivo: preparado.motivo, campo: preparado.campo }
-    );
+    if (preparado.ok) {
+      const p = preparado.p;
+      const etiquetaUtilidad = resumenUtilidadCorto(p.utilidad);
+      revisados.push({
+        renglon: r.renglon,
+        ...prefijoHoja,
+        estado: "listo",
+        ubicacion: p.ubicacion,
+        municipio: p.municipio,
+        seccion: p.seccionNum,
+        ...(p.telefono === null ? { sinTelefono: true } : {}),
+        ...(etiquetaUtilidad ? { utilidad: etiquetaUtilidad } : {})
+      });
+      porUbicarFlags.push(p.porUbicar);
+    } else {
+      revisados.push({ renglon: r.renglon, ...prefijoHoja, estado: "error", motivo: preparado.motivo, campo: preparado.campo });
+      porUbicarFlags.push(false);
+    }
   }
 
-  const resumen = resumir(revisados);
+  const resumen = resumir(revisados, porUbicarFlags);
   await getDatabaseClient().insert(schema.auditLogs).values({
     actorUserId: actor.actorId,
     action: "contacts.import_review",
@@ -299,22 +420,26 @@ export async function revisarImportacion(
   return { ok: true, renglones: revisados, resumen };
 }
 
-function resumir(renglones: readonly { estado: string; ubicacion?: Ubicacion | undefined; porUbicar?: boolean | undefined }[]): Resumen {
+function resumir(
+  renglones: readonly { estado: string; porUbicar?: boolean | undefined }[],
+  porUbicarFlags?: readonly boolean[]
+): Resumen {
   const cuenta = (e: string) => renglones.filter((r) => r.estado === e).length;
   return {
     renglones: renglones.length,
     listos: cuenta("listo") + cuenta("guardado"),
     repetidos: cuenta("repetido"),
     errores: cuenta("error"),
-    // Se busca el domicilio de todo el que no trae su punto: con solo domicilio y con sección.
-    porUbicar: renglones.filter((r) => r.ubicacion === "domicilio" || r.ubicacion === "seccion" || r.porUbicar).length
+    porUbicar: porUbicarFlags
+      ? porUbicarFlags.filter(Boolean).length
+      : renglones.filter((r) => Boolean(r.porUbicar)).length
   };
 }
 
 export type RenglonGuardado =
-  | { renglon: number; estado: "guardado"; contactId: string; porUbicar: boolean }
-  | { renglon: number; estado: "repetido"; motivo: string; contactoExistenteId?: string | undefined }
-  | { renglon: number; estado: "error"; motivo: string; campo?: CampoImportable | undefined };
+  | { renglon: number; hoja?: string | undefined; estado: "guardado"; contactId: string; porUbicar: boolean }
+  | { renglon: number; hoja?: string | undefined; estado: "repetido"; motivo: string; contactoExistenteId?: string | undefined }
+  | { renglon: number; hoja?: string | undefined; estado: "error"; motivo: string; campo?: CampoImportable | undefined };
 
 /**
  * Guarda una tanda (hasta `RENGLONES_POR_TANDA`). Todo se vuelve a revisar: la vista previa la hizo el
@@ -337,48 +462,64 @@ export async function guardarTanda(
   const previas = new Map(
     (
       await db
-        .select({ id: schema.contacts.id, clave: schema.contacts.clientRequestId, autor: schema.contacts.createdByUserId, seccion: schema.contacts.sectionId, lat: schema.contacts.exactLatitude })
+        .select({
+          id: schema.contacts.id,
+          clave: schema.contacts.clientRequestId,
+          autor: schema.contacts.createdByUserId,
+          seccion: schema.contacts.sectionId,
+          lat: schema.contacts.exactLatitude,
+          calle: schema.contacts.address
+        })
         .from(schema.contacts)
         .where(inArray(schema.contacts.clientRequestId, claves))
     ).map((f) => [f.clave, f])
   );
 
   const bases = renglones.map((r) => nombreYTelefono(r));
-  const nuevos = bases.flatMap((b, i) => (b.ok && !previas.has(renglones[i]!.clientRequestId) ? [b.telefono] : []));
+  const nuevos = bases.flatMap((b, i) => (b.ok && b.telefono && !previas.has(renglones[i]!.clientRequestId) ? [b.telefono] : []));
   const enElPadron = await ciudadanosConLosTelefonos(nuevos);
   const secciones = await seccionesDe(renglones);
-  const enElArchivo = repetidosEnElArchivo(renglones);
+  const enElArchivo = repetidosConHoja(renglones);
 
   const resultado: RenglonGuardado[] = [];
   for (const [i, r] of renglones.entries()) {
+    const prefijoHoja = r.hoja ? { hoja: r.hoja } : {};
     const previa = previas.get(r.clientRequestId);
     if (previa) {
       resultado.push(
         previa.autor === actor.actorId
-          ? { renglon: r.renglon, estado: "guardado", contactId: previa.id, porUbicar: previa.lat === null }
-          : { renglon: r.renglon, estado: "error", motivo: "Esta solicitud ya se usó." }
+          ? { renglon: r.renglon, ...prefijoHoja, estado: "guardado", contactId: previa.id, porUbicar: previa.lat === null && Boolean(previa.calle) }
+          : { renglon: r.renglon, ...prefijoHoja, estado: "error", motivo: "Esta solicitud ya se usó." }
       );
       continue;
     }
     const base = bases[i]!;
     if (!base.ok) {
-      resultado.push({ renglon: r.renglon, estado: "error", motivo: base.motivo, campo: base.campo });
+      resultado.push({ renglon: r.renglon, ...prefijoHoja, estado: "error", motivo: base.motivo, campo: base.campo });
       continue;
     }
-    const primero = enElArchivo.get(r.renglon);
+    const primero = enElArchivo.get(claveDeRenglon(r));
     if (primero !== undefined) {
-      resultado.push({ renglon: r.renglon, estado: "repetido", motivo: `El mismo teléfono está en el renglón ${primero}.` });
+      resultado.push({ renglon: r.renglon, ...prefijoHoja, estado: "repetido", motivo: motivoRepetidoEnArchivo(primero, r.hoja) });
       continue;
     }
-    const existente = enElPadron.get(base.telefono);
-    if (existente) {
-      const loVe = await veCiudadano(ctx.alcance, existente);
-      resultado.push({ renglon: r.renglon, estado: "repetido", motivo: YA_REGISTRADO, contactoExistenteId: loVe ? existente : undefined });
-      continue;
+    if (base.telefono) {
+      const existente = enElPadron.get(base.telefono);
+      if (existente) {
+        const loVe = await veCiudadano(ctx.alcance, existente);
+        resultado.push({
+          renglon: r.renglon,
+          ...prefijoHoja,
+          estado: "repetido",
+          motivo: YA_REGISTRADO,
+          contactoExistenteId: loVe ? existente : undefined
+        });
+        continue;
+      }
     }
     const preparado = await prepararRenglon(r, base, ctx, resueltas.opciones, secciones);
     if (!preparado.ok) {
-      resultado.push({ renglon: r.renglon, estado: "error", motivo: preparado.motivo, campo: preparado.campo });
+      resultado.push({ renglon: r.renglon, ...prefijoHoja, estado: "error", motivo: preparado.motivo, campo: preparado.campo });
       continue;
     }
     const p = preparado.p;
@@ -388,7 +529,7 @@ export async function guardarTanda(
         lastName: p.lastName || undefined,
         maternalLastName: p.maternalLastName || undefined,
         displayName: p.displayName,
-        phone: p.telefono,
+        phone: p.telefono ?? undefined,
         email: p.correo,
         birthDay: p.nacimiento?.dia,
         birthMonth: p.nacimiento?.mes,
@@ -406,17 +547,24 @@ export async function guardarTanda(
         clientRequestId: r.clientRequestId
       });
       if (alta.ok) {
-        resultado.push({ renglon: r.renglon, estado: "guardado", contactId: alta.contactId, porUbicar: p.ubicacion !== "punto" });
+        if (p.utilidad) {
+          try {
+            await registrarUtilidadDesdeImportacion(actor, alta.contactId, p.utilidad, r.clientRequestId);
+          } catch (utilError) {
+            registrarError("Importar ciudadanos: no se pudo registrar la utilidad ligada", utilError);
+          }
+        }
+        resultado.push({ renglon: r.renglon, ...prefijoHoja, estado: "guardado", contactId: alta.contactId, porUbicar: p.porUbicar });
       } else if (alta.code === "telefono_repetido") {
         // Otro renglón de esta misma tanda acaba de guardar ese teléfono, o alguien lo registró entre la
         // revisión y el guardado.
-        resultado.push({ renglon: r.renglon, estado: "repetido", motivo: YA_REGISTRADO, contactoExistenteId: alta.contactoExistenteId });
+        resultado.push({ renglon: r.renglon, ...prefijoHoja, estado: "repetido", motivo: YA_REGISTRADO, contactoExistenteId: alta.contactoExistenteId });
       } else {
-        resultado.push({ renglon: r.renglon, estado: "error", motivo: alta.message });
+        resultado.push({ renglon: r.renglon, ...prefijoHoja, estado: "error", motivo: alta.message });
       }
     } catch (error) {
       registrarError("Importar ciudadanos: un renglón no se guardó", error);
-      resultado.push({ renglon: r.renglon, estado: "error", motivo: "No se pudo guardar este renglón. Intenta de nuevo." });
+      resultado.push({ renglon: r.renglon, ...prefijoHoja, estado: "error", motivo: "No se pudo guardar este renglón. Intenta de nuevo." });
     }
   }
 
@@ -488,25 +636,18 @@ declare global {
 
 const esperar = (ms: number) => new Promise((listo) => setTimeout(listo, ms));
 
+/** Limpia símbolos frecuentes de listas manuales («#22», «INT ») antes de consultar Nominatim. */
+function limpiarCalleParaMapa(calle: string): string {
+  return calle
+    .replace(/^int\.?\s+/i, "")
+    .replace(/\s*#\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /**
  * Busca en OpenStreetMap el domicilio de ciudadanos importados que no tienen su punto en el mapa: los que solo
  * traían domicilio y los que traían sección (se ven en el centro de su sección).
- *
- * Con cuidado, porque OpenStreetMap admite una consulta por segundo y bloquea a quien abusa, y las búsquedas
- * de domicilio de las brigadas salen por la misma dirección del servidor:
- * - un solo envío ubica a la vez en todo el servidor (otro, aunque sea de la misma persona en otra pestaña,
- *   recibe `ocupado`);
- * - una búsqueda cada `ESPERA_ENTRE_BUSQUEDAS_MS`;
- * - `UBICACIONES_POR_HORA` por persona;
- * - si OpenStreetMap no contesta o dice que hay demasiadas, se detiene (`saturado`).
- *
- * Solo se acepta un resultado dentro del municipio del ciudadano. Con número de casa queda en ese punto; sin él
- * (OpenStreetMap da la calle entera, no la casa), solo en su sección: una calle no se hace pasar por domicilio.
- * Quien ya trae sección solo gana su punto con número de casa y dentro de esa misma sección: la sección del
- * Excel manda, como al importar (un punto en otra sección es un error del renglón).
- * Solo trabaja sobre lo que importó la misma persona, sigue sin punto y no se ha buscado; con cualquier otro id,
- * `no_aplica`. Cada búsqueda que OpenStreetMap contesta queda en la auditoría (`contacts.locate`), solo con la
- * sección: así no se repite.
  */
 export async function ubicarPorDomicilio(
   actor: ActorContext,
@@ -558,8 +699,9 @@ export async function ubicarPorDomicilio(
       globalThis.__importacionUltimaBusqueda = Date.now();
       globalThis.__importacionUbicando = { quien: actor.actorId, hasta: Date.now() + 60_000 };
 
-      const colonia = f.colonia && f.colonia !== "Por identificar" ? f.colonia : null;
-      const texto = [[f.calle, f.numero].filter(Boolean).join(" "), colonia].filter(Boolean).join(", ");
+      const calleLimpia = limpiarCalleParaMapa(f.calle);
+      const colonia = f.colonia && f.colonia !== "Por identificar" ? limpiarColonia(f.colonia) ?? null : null;
+      const texto = [[calleLimpia, f.numero].filter(Boolean).join(" "), colonia].filter(Boolean).join(", ");
       const { filas, saturado } = await buscarDireccion(texto, f.municipio, { limite: 5, msEspera: 4000 });
       if (saturado) {
         detenido = "saturado";

@@ -169,6 +169,7 @@ describe("la vista previa", () => {
       persona(6, "Eva", null),
       persona(7, "Fer", "3300000007", { municipio: "Tonalá", seccion: String(SECCION.z1) }),
       persona(8, "Gil", "+52 33 1111 2222"),
+      fila(9, { nombre: "zz Sin Contacto" }),
       fila(10, { nombre: "zz Ivan", telefono: "3300000010" }),
       persona(11, "Juan", "330000011"),
       persona(12, "Kim", "3300000012", { latitud: "25", longitud: "-90" }),
@@ -185,11 +186,15 @@ describe("la vista previa", () => {
     expect(f.get(3)).toEqual({ renglon: 3, estado: "listo", ubicacion: "punto", municipio: "Tonalá", seccion: SECCION.t2 });
     expect(f.get(4)).toEqual({ renglon: 4, estado: "listo", ubicacion: "domicilio", municipio: "Tonalá", seccion: null });
     expect(f.get(5)).toMatchObject({ estado: "repetido", motivo: "El mismo teléfono está en el renglón 2." });
-    expect(f.get(6)).toMatchObject({ estado: "error", campo: "telefono", motivo: "Falta el teléfono." });
+    // Con domicilio y sin teléfono se permite importar, avisando que no se revisa si está repetido.
+    expect(f.get(6)).toEqual({ renglon: 6, estado: "listo", ubicacion: "domicilio", municipio: "Tonalá", seccion: null, sinTelefono: true });
     expect(f.get(7)).toMatchObject({ estado: "error", campo: "seccion", motivo: expect.stringContaining("es de Zapopan, no de Tonalá") });
     // «+52 33 1111 2222» es el mismo teléfono que la ficha guardó como 3311112222.
     expect(f.get(8)).toMatchObject({ estado: "repetido", motivo: "Ya está registrado en el CRM con ese teléfono.", contactoExistenteId: existente });
-    expect(f.get(10)).toMatchObject({ estado: "error", campo: "calle" });
+    // Sin teléfono ni domicilio: sigue siendo error.
+    expect(f.get(9)).toMatchObject({ estado: "error", campo: "telefono", motivo: expect.stringContaining("al menos uno") });
+    // Con teléfono y sin domicilio: entra listo en «Sin ubicación» sin gastar búsquedas de mapa.
+    expect(f.get(10)).toEqual({ renglon: 10, estado: "listo", ubicacion: "sin_ubicacion", municipio: "Tonalá", seccion: null });
     expect(f.get(11)).toMatchObject({ estado: "error", campo: "telefono", motivo: "El teléfono debe tener 10 dígitos." });
     expect(f.get(12)).toMatchObject({ estado: "error", campo: "latitud", motivo: "La ubicación está fuera de Jalisco." });
     expect(f.get(13)).toMatchObject({ estado: "error", campo: "seccion", motivo: expect.stringContaining(`cae en la sección ${SECCION.t2}`) });
@@ -197,8 +202,8 @@ describe("la vista previa", () => {
     expect(f.get(15)).toMatchObject({ estado: "error", campo: "correo" });
     expect(f.get(16)).toMatchObject({ estado: "error", campo: "nacimiento" });
     expect(f.get(17)).toMatchObject({ estado: "error", campo: "municipio", motivo: "«Narnia» no es un municipio de Jalisco." });
-    // Se buscará el domicilio de todo el que no trae su punto: Ana (sección), Carla y Mar (solo domicilio).
-    expect(r.cuerpo.resumen).toEqual({ renglones: 15, listos: 4, repetidos: 2, errores: 9, porUbicar: 3 });
+    // Se buscará el domicilio de quienes traen calle y no traen punto: Ana (sección), Carla, Eva y Mar; Ivan no trae calle.
+    expect(r.cuerpo.resumen).toEqual({ renglones: 16, listos: 6, repetidos: 2, errores: 8, porUbicar: 4 });
     expect(await cuantosCiudadanos()).toBe(antes);
   });
 
@@ -255,7 +260,7 @@ describe("la vista previa", () => {
       .from(schema.auditLogs)
       .where(and(eq(schema.auditLogs.action, "contacts.import_review"), eq(schema.auditLogs.actorUserId, x.u.MA)));
     expect(filas.length).toBeGreaterThan(0);
-    expect(filas.map((f) => f.despues)).toContainEqual({ renglones: 15, listos: 4, repetidos: 2, errores: 9, porUbicar: 3, municipio: "Tonalá" });
+    expect(filas.map((f) => f.despues)).toContainEqual({ renglones: 16, listos: 6, repetidos: 2, errores: 8, porUbicar: 4, municipio: "Tonalá" });
     const todo = JSON.stringify(filas);
     for (const prohibido of ["zz Ana", "3300000002", "Calle de", "3311112222"]) expect(todo).not.toContain(prohibido);
   });
@@ -354,7 +359,7 @@ describe("guardar", () => {
 
   it("los renglones con error tampoco se guardan", async () => {
     const antes = await cuantosCiudadanos();
-    const r = await guardar("MA", [persona(2, "Sin Teléfono", null), persona(3, "Lejos", "3300000041", { latitud: "25", longitud: "-90" })]);
+    const r = await guardar("MA", [fila(2, { nombre: "zz Sin Datos" }), persona(3, "Lejos", "3300000041", { latitud: "25", longitud: "-90" })]);
     expect(r.cuerpo.renglones.map((g: { estado: string }) => g.estado)).toEqual(["error", "error"]);
     expect(await cuantosCiudadanos()).toBe(antes);
   });
@@ -546,5 +551,141 @@ describe("ubicar por domicilio", () => {
     expect(pendientes).toContain(u[5]);
     for (const i of [2, 3, 4, 6, 7, 8]) expect(pendientes, `renglón ${i}`).not.toContain(u[i]);
     expect(await pendientesDeUbicar(x.u.AT)).not.toContain(u[5]);
+  });
+});
+
+describe("utilidades y apoyos del ciudadano (importación y ficha)", () => {
+  it("importa renglones con tinacos (u otros objetos), limpia prefijos, detecta municipio escrito y guarda en contact_utilities sin duplicar al reenviar", async () => {
+    const claveFila = id();
+    const lote = [
+      {
+        renglon: 4,
+        hoja: "TINACOS OCT-26",
+        clientRequestId: claveFila,
+        datos: {
+          nombre: "zz Adán Tinaco",
+          calle: "HIDALGO NORTE #22",
+          colonia: "FRACC: LAS PALMAS",
+          producto: "TINACO",
+          cantidad: "2",
+          folio: "71",
+          fechaPedido: "2026-10-26",
+          costoTotal: "3000",
+          entregado: "SI",
+          nota: "A DOMICILIO"
+        }
+      },
+      {
+        renglon: 9,
+        hoja: "febrero",
+        clientRequestId: id(),
+        datos: {
+          nombre: "zz Ana Zapopan",
+          calle: "JUAREZ #123 COL. CENTRO EN ZAPOPAN",
+          telefono: "33 0000 56 78",
+          producto: "CALENTADOR SOLAR 15 TUBOS",
+          costoTotal: "4000",
+          anticipo: "2000"
+        }
+      }
+    ];
+
+    // La administración de Tonalá no puede importar el renglón detectado como Zapopan.
+    const revAT = await revisar("AT", lote);
+    expect(porRenglon(revAT.cuerpo).get(9)).toMatchObject({ estado: "error", campo: "municipio", motivo: expect.stringContaining("Zapopan") });
+
+    const r = await guardar("MA", lote, { municipio: "Tonalá" });
+    expect(r.estado).toBe(200);
+    const contactId = porRenglon(r.cuerpo).get(4).contactId as string;
+    expect(contactId).toBeTruthy();
+
+    // Reenviar la misma tanda no duplica ni el ciudadano ni la utilidad.
+    const reenvio = await guardar("MA", lote, { municipio: "Tonalá" });
+    expect(porRenglon(reenvio.cuerpo).get(4).contactId).toBe(contactId);
+
+    const utilidades = await (await db())
+      .select()
+      .from(schema.contactUtilities)
+      .where(eq(schema.contactUtilities.contactId, contactId));
+    expect(utilidades).toHaveLength(1);
+    expect(utilidades[0]).toMatchObject({
+      itemName: "TINACO",
+      quantity: 2,
+      folio: "71",
+      totalCost: 3000,
+      deliveryStatus: "entregado",
+      source: "importacion",
+      sourceSheet: "TINACOS OCT-26"
+    });
+
+    // Consultar, registrar cualquier objeto futuro y actualizar estado desde las rutas de la ficha.
+    const rutasLista = await import("../app/api/crm/contacts/[id]/utilidades/route");
+    const rutasItem = await import("../app/api/crm/contacts/[id]/utilidades/[utilityId]/route");
+
+    // Sin sesión -> 401; fuera de alcance (Zapopan viendo ciudadano de Tonalá) -> 404; brigadista registrando -> 403.
+    sesion.actor = null;
+    expect((await rutasLista.GET(new Request("http://localhost"), { params: Promise.resolve({ id: contactId }) })).status).toBe(401);
+    sesion.actor = x.actor("AZ");
+    expect((await rutasLista.GET(new Request("http://localhost"), { params: Promise.resolve({ id: contactId }) })).status).toBe(404);
+    sesion.actor = x.actor("M1");
+    expect(
+      (
+        await rutasLista.POST(
+          new Request("http://localhost", { method: "POST", body: JSON.stringify({ itemName: "Despensa" }) }),
+          { params: Promise.resolve({ id: contactId }) }
+        )
+      ).status
+    ).toBe(403);
+
+    // Administración de Tonalá registra un nuevo objeto futuro («Silla de ruedas») y luego lo marca entregado.
+    sesion.actor = x.actor("AT");
+    const claveManual = id();
+    const alta = await rutasLista.POST(
+      new Request("http://localhost", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ itemName: "Silla de ruedas", quantity: 1, deliveryStatus: "pendiente", notes: "Entrega prioritaria", clientRequestId: claveManual })
+      }),
+      { params: Promise.resolve({ id: contactId }) }
+    );
+    expect(alta.status).toBe(201);
+    const creada = (await alta.json()) as { utilidad: { id: string; itemName: string } };
+    expect(creada.utilidad.itemName).toBe("Silla de ruedas");
+
+    // Idempotencia con la misma clave.
+    const repetida = await rutasLista.POST(
+      new Request("http://localhost", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ itemName: "Silla de ruedas", quantity: 1, clientRequestId: claveManual })
+      }),
+      { params: Promise.resolve({ id: contactId }) }
+    );
+    expect(repetida.status).toBe(200);
+
+    const upd = await rutasItem.PATCH(
+      new Request("http://localhost", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deliveryStatus: "entregado" })
+      }),
+      { params: Promise.resolve({ id: contactId, utilityId: creada.utilidad.id }) }
+    );
+    expect(upd.status).toBe(200);
+    expect(((await upd.json()) as { utilidad: { deliveryStatus: string } }).utilidad.deliveryStatus).toBe("entregado");
+
+    // Restricción CHECK de la migración 0031 rechaza cantidad <= 0 o estado fuera de catálogo.
+    await expect(
+      (await db()).execute(
+        sql`INSERT INTO contact_utilities (contact_id, item_name, quantity, delivery_status, source, created_by_user_id)
+            VALUES (${contactId}, 'Prueba', 0, 'pendiente', 'manual', ${x.u.AT})`
+      )
+    ).rejects.toThrow();
+    await expect(
+      (await db()).execute(
+        sql`INSERT INTO contact_utilities (contact_id, item_name, delivery_status, source, created_by_user_id)
+            VALUES (${contactId}, 'Prueba', 'inventado', 'manual', ${x.u.AT})`
+      )
+    ).rejects.toThrow();
   });
 });

@@ -233,15 +233,22 @@ Siguen existiendo solo para que un enlace o marcador viejo no se rompa.
 ### Ficha del ciudadano · `/crm/contacts/[id]`
 
 - **Para qué:** sus datos, Llamar, WhatsApp y Cómo llegar, domicilio, sección y colonia, visitas, notas, a quién
-  está asignado y «Lo que ha pedido» (Escucha Social, D10).
+  está asignado, «Lo que ha pedido» (Escucha Social, D10) y «Utilidades y apoyos» (tinacos, calentadores o cualquier
+  objeto futuro, manual o desde Excel).
 - **Quién entra:** quien ve al ciudadano (`veCiudadano`); si no, 404. Lo que abre el maestro queda en la auditoría
   (`registrarConsultaDelMaestro`).
 - **Quién hace qué:** corregir datos y domicilio, quien ya lo ve; sección y colonia, la regla de
-  `POST /api/crm/contacts/[id]/territory`.
+  `POST /api/crm/contacts/[id]/territory`; registrar o actualizar utilidades, quien puede registrar ciudadanos
+  (`Permission.ContactsCreate`).
 - **Archivos:** `crm/contacts/[id]/page.tsx`, `DatosPersonales.tsx`, `EditarDomicilio.tsx`,
-  `components/AccionesDeContacto.tsx`, `components/LoQueHaPedido.tsx`.
-- **APIs:** `/api/crm/contacts/[id]` y sus `territory`, `notes`, `assignment`, `visits`.
-- **Pruebas:** `datos-del-ciudadano`, `domicilios`, `acciones-de-contacto` (unidad), `escucha-social`.
+  `components/AccionesDeContacto.tsx`, `components/LoQueHaPedido.tsx`, `components/UtilidadesDelCiudadano.tsx`,
+  `lib/utilidades-ciudadano.ts`, `lib/utilidades-ciudadano-servicio.ts`.
+- **APIs:** `/api/crm/contacts/[id]` y sus `territory`, `notes`, `assignment`, `visits`, `utilidades` (`GET`/`POST`,
+  `PATCH /utilidades/[utilityId]`).
+- **Datos:** migración `0031_utilidades_del_ciudadano.sql` (`contact_utilities`, notas cifradas, idempotente por
+  `client_request_id`, reglas `CHECK` `NOT VALID`). Auditoría: `contacts.utility_create`, `contacts.utility_update`.
+- **Pruebas:** `datos-del-ciudadano`, `domicilios`, `acciones-de-contacto` (unidad), `utilidades-ciudadano` (unidad),
+  `importar-ciudadanos` (utilidades + permisos + migración `0031`), `escucha-social`.
 - Ficha de referencia.
 
 ### Registrar ciudadano · `/crm/nuevo`
@@ -268,13 +275,19 @@ Siguen existiendo solo para que un enlace o marcador viejo no se rompa.
   2026-11-21). Se llega desde el Directorio; no está en el menú.
 - **Quién entra:** solo administración. El maestro importa a cualquier municipio (elige el de quienes no lo dicen
   en su renglón); un administrador municipal, solo al suyo: un renglón de otro municipio sale como error.
-- **Cómo funciona:** el archivo (.xlsx, hasta 2,000 personas y 5 MB) se lee en el navegador; al servidor solo
-  viajan los renglones, en el cuerpo. Primero la vista previa (nada se guarda): cada renglón sale listo, repetido
-  o con error, con qué corregir. Después se guardan los listos, en tandas de 100, con una clave por renglón
-  (`clientRequestId`): reenviar no duplica. No va por la cola sin señal: es trabajo de escritorio.
-- **Cada renglón** necesita nombre, teléfono (10 dígitos; «+52 33…» se acepta y se guarda en diez) y calle. Las
-  columnas se reconocen por su título, sin importar acentos ni mayúsculas, y con otros nombres («Celular»,
-  «Domicilio»…): la lista está en `COLUMNAS` de `lib/importar-ciudadanos.ts`. Plantilla: `public/plantilla-ciudadanos.xlsx`.
+- **Cómo funciona:** el archivo (.xlsx, hasta 2,000 personas y 5 MB) se lee en el navegador con `readXlsxFile`
+  (todas las pestañas y lectura numérica exacta sin corromper notación científica); al servidor solo viajan los
+  renglones, en el cuerpo. Con varias pestañas ofrece selector de hoja o «Todas las hojas compatibles juntas», más
+  ajuste manual de columnas cuando algún encabezado no es estándar (como «Column 1»). Primero la vista previa (nada
+  se guarda): cada renglón sale listo, repetido o con error, con qué corregir. Después se guardan los listos, en
+  tandas de 100, con una clave por renglón (`clientRequestId`): reenviar no duplica. No va por la cola sin señal: es
+  trabajo de escritorio.
+- **Cada renglón** necesita nombre y al menos teléfono (10 dígitos; «+52 33…», notación científica y dos teléfonos en
+  la misma celda se aceptan; el segundo pasa a la nota) o domicilio. Los valores de relleno («N/A», «S/N») se limpian,
+  se quitan prefijos de colonia («FRACC:», «COL.») y se detecta el municipio si viene escrito en domicilio/colonia
+  («… en Zapopan», «Camichines, Tonalá»). Las columnas de apoyo/utilidades (producto, cantidad, folio, fecha del
+  pedido, costo, anticipo, entregado) se guardan en `contact_utilities` y en la nota inicial. Las columnas se reconocen
+  por su título (`COLUMNAS` en `lib/importar-ciudadanos.ts`). Plantilla: `public/plantilla-ciudadanos.xlsx`.
 - **Repetidos:** el teléfono que ya está en el padrón (por su huella, también con 52 o 521 delante) o dos veces
   en el archivo no se guarda. «Ver ficha» solo si quien importa la puede abrir.
 - **Ubicación:** con latitud y longitud, en su punto (la sección sale del punto); con sección, en el centro de su
@@ -428,3 +441,33 @@ Siguen existiendo solo para que un enlace o marcador viejo no se rompa.
 - **Archivos:** `auditoria/page.tsx`; `lib/auditoria.ts`, `lib/auditoria-acciones.ts` (el nombre de cada acción).
 - **Pruebas:** `auditoria-acciones`.
 - Ficha de referencia.
+
+### WhatsApp · `/whatsapp`
+
+- **Para qué:** conectar la línea oficial de WhatsApp (por QR rápido con Baileys o Meta Cloud API), ver y
+  responder conversaciones dentro del alcance, probar el intérprete de IA/comandos, crear y aprobar campañas
+  conmemorativas y activar cumpleaños automáticos y alertas operativas.
+- **Quién entra:** `admin`, `direction`, `territorial_coordinator` (`capacidades.ts`, `MANDO`). Las pestañas de
+  campañas, reglas automáticas y conexión QR son solo para administración.
+- **Quién ve qué:** el maestro ve todas las conversaciones (si abre la de un ciudadano queda en `audit_logs` con
+  `master.view`); la administración municipal, las de su municipio y su gente; dirección y líder, solo las de
+  ciudadanos o integrantes dentro de su alcance (`contactosVisibles` / `allowedUserIds`). Un id fuera de alcance
+  responde 404.
+- **Privacidad:** teléfonos, mensajes nuevos, borradores de sesión y cola saliente van cifrados (`encryptedText`);
+  las búsquedas viajan en `POST /api/whatsapp/conversaciones/consulta`, nunca en la URL; el auto-registro ciudadano
+  no revela si un teléfono ya existía; la creación/aprobación de cuentas nunca envía contraseñas por chat (usa
+  enlaces temporales de un solo uso en `/activar-cuenta`). Quien responde `BAJA`/`STOP` queda excluido de envíos.
+- **En otras pantallas:** «Mi WhatsApp y alertas» en `/perfil` (pestaña Seguridad, cualquier rol) para vincular el
+  WhatsApp propio con código de 6 dígitos y configurar preferencias de alertas; insignia y envío rápido en la ficha
+  del ciudadano (`/crm/contacts/[id]`).
+- **Archivos:** `whatsapp/page.tsx`, `WhatsappClient.tsx`, `components/MiWhatsappPerfil.tsx`,
+  `components/EstadoWhatsappCiudadano.tsx`, `app/activar-cuenta/*`, `lib/whatsapp-dominio.ts`,
+  `lib/whatsapp-ia.ts`, `lib/whatsapp-servicio.ts`, `lib/whatsapp-bot-servicio.ts`, `scripts/whatsapp/worker.ts`.
+- **APIs:** `/api/whatsapp/cuenta`, `/api/whatsapp/conversaciones/consulta`, `/api/whatsapp/conversaciones/[id]`,
+  `/api/whatsapp/mensajes`, `/api/whatsapp/campanas` (y `[id]`), `/api/whatsapp/reglas`, `/api/whatsapp/vincular`,
+  `/api/whatsapp/simular`, `/api/whatsapp/contacto/[id]`, `/api/webhooks/whatsapp`, `/api/public/activar-cuenta`.
+- **Datos:** migración `0032_whatsapp_automatizado.sql` (`whatsapp_accounts`, `whatsapp_link_codes`,
+  `account_activation_tokens`, `whatsapp_sessions`, `whatsapp_campaigns`, `whatsapp_automation_rules`,
+  `whatsapp_outbound_queue`, `whatsapp_dispatch_log` y columnas aditivas en `user_profiles`, `contacts`,
+  `inbox_conversations` e `inbox_messages`).
+- **Pruebas:** `src/lib/whatsapp-dominio.test.ts`, `tests/whatsapp-automatizado.test.ts`.

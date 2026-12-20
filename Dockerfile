@@ -28,6 +28,7 @@ COPY --from=builder /app/db ./db
 # de produccion las utilidades de VPS: despliegue, inspeccion y acceso SSH.
 COPY --from=builder /app/scripts/db ./scripts/db
 COPY --from=builder /app/scripts/outbox ./scripts/outbox
+COPY --from=builder /app/scripts/whatsapp ./scripts/whatsapp
 COPY --from=builder /app/scripts/composition ./scripts/composition
 COPY --from=builder /app/packages ./packages
 RUN mkdir -p apps/web/public

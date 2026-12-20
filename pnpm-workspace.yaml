@@ -4,8 +4,10 @@ packages:
   - "packages/modules/*"
   - "packages/shared/*"
 allowBuilds:
+  '@whiskeysockets/baileys': false
   argon2: true
   esbuild: true
+  protobufjs: false
   puppeteer: true
   sharp: true
 # sharp llega con Next (optimizador de imágenes). Next 15.5.28 acepta ^0.34.3 o ^0.35.5, y pnpm se quedaba

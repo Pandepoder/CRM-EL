@@ -31,6 +31,8 @@ export const ACCIONES: Record<string, string> = {
   "contacts.import": "Ciudadanos importados desde Excel",
   "contacts.import_review": "Excel revisado antes de importar",
   "contacts.locate": "Domicilio de un ciudadano buscado en el mapa",
+  "contacts.utility_create": "Utilidad o apoyo registrado a un ciudadano",
+  "contacts.utility_update": "Utilidad o apoyo de un ciudadano actualizado",
   "incidents.archive_resolved": "Incidencia archivada",
   "territory.contact_linked": "Domicilio vinculado",
   "assignments.responsible_assigned": "Responsable asignado",
@@ -61,7 +63,21 @@ export const ACCIONES: Record<string, string> = {
   // Plan de auditoría de menús, fase 5 (Logística).
   "inventory.edit": "Artículo de logística editado",
   "inventory.archive": "Artículo de logística archivado",
-  "inventory.restore": "Artículo de logística devuelto a la lista"
+  "inventory.restore": "Artículo de logística devuelto a la lista",
+  // Automatización de WhatsApp.
+  "whatsapp.account_command": "Acción sobre la conexión de WhatsApp",
+  "whatsapp.account_link": "WhatsApp vinculado a una cuenta",
+  "whatsapp.account_unlink": "WhatsApp desvinculado de una cuenta",
+  "whatsapp.message_send": "Mensaje de WhatsApp enviado",
+  "whatsapp.campaign_create": "Campaña de WhatsApp creada",
+  "whatsapp.campaign_approve": "Campaña de WhatsApp aprobada para envío",
+  "whatsapp.campaign_pause": "Campaña de WhatsApp pausada o cancelada",
+  "whatsapp.rule_create": "Regla automática de WhatsApp creada",
+  "whatsapp.rule_update": "Regla automática de WhatsApp actualizada",
+  "whatsapp.opt_out": "Ciudadano dio de baja mensajes de WhatsApp",
+  "whatsapp.bot_contact_create": "Ciudadano registrado vía WhatsApp",
+  "whatsapp.bot_user_approve": "Solicitud de brigada aprobada vía WhatsApp",
+  "whatsapp.account_activate": "Cuenta activada desde enlace de WhatsApp"
 };
 
 /** Grupos del filtro de la pantalla: prefijos de acción. */
@@ -74,5 +90,6 @@ export const GRUPOS_DE_ACCIONES = [
   { clave: "incidencias", etiqueta: "Incidencias y agenda", prefijos: ["incidents.", "agenda."] },
   { clave: "escucha", etiqueta: "Escucha Social", prefijos: ["social."] },
   { clave: "estructura", etiqueta: "Estructura Electoral", prefijos: ["electoral."] },
-  { clave: "logistica", etiqueta: "Logística", prefijos: ["inventory."] }
+  { clave: "logistica", etiqueta: "Logística", prefijos: ["inventory."] },
+  { clave: "whatsapp", etiqueta: "WhatsApp y alertas", prefijos: ["whatsapp."] }
 ] as const;

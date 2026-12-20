@@ -52,6 +52,7 @@ export const ACCESO_A_PANTALLAS = {
   "/avisar-incidencia": ["capturist", "visit_responsible"],
   "/escucha-social": TODOS,
   "/logistica": ["admin", "direction"],
+  "/whatsapp": MANDO,
   "/perfil": TODOS,
   // Avisar que algo falla o no se entiende: cualquiera. Solo puede señalar pantallas que abre (`lib/problemas.ts`).
   "/reportar-problema": TODOS,

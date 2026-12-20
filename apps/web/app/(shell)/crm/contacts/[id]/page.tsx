@@ -10,13 +10,15 @@ import {
 import { useRouter } from "next/navigation";
 import { MediaGallery } from "@/components/MediaGallery";
 import { AccionesDeContacto } from "@/components/AccionesDeContacto";
+import { EstadoWhatsappCiudadano } from "@/components/EstadoWhatsappCiudadano";
 import { agregarFrase, ElegirResultado, FrasesRapidas } from "@/components/ElegirResultado";
 import { LoQueHaPedido } from "@/components/LoQueHaPedido";
 import { MarcaMunicipio } from "@/components/MarcaMunicipio";
+import { UtilidadesDelCiudadano } from "@/components/UtilidadesDelCiudadano";
 import { LARGO_MAXIMO_RESUMEN_VISITA, RESULTADOS_ACTIVIDAD } from "@/lib/actividades";
 import { celebrar } from "@/lib/celebraciones";
 import { enviarOEncolar, TEXTO_DE_ESPERA } from "@/lib/cola-de-envios";
-import { useUsuarioActualId } from "@/lib/usuario-contexto";
+import { useUsuarioActual, useUsuarioActualId } from "@/lib/usuario-contexto";
 import { DatosPersonales, type DatosDelCiudadano } from "./DatosPersonales";
 import { EditarDomicilio } from "./EditarDomicilio";
 
@@ -99,6 +101,7 @@ export default function ContactDetailPage({ params }: { params: Promise<{ id: st
   const { id } = use(params);
   const router = useRouter();
   // De quién es lo que se guarda en la cola del teléfono (en un teléfono compartido no se envía con otra sesión).
+  const usuarioActual = useUsuarioActual();
   const usuarioId = useUsuarioActualId();
 
   const [detail, setDetail] = useState<ContactDetail | null>(null);
@@ -438,6 +441,12 @@ export default function ContactDetailPage({ params }: { params: Promise<{ id: st
         ].filter(Boolean).join(", ") : null}
       />
 
+      <EstadoWhatsappCiudadano
+        contactId={detail.contactId}
+        tieneTelefono={Boolean(detail.phoneNumber)}
+        puedeEnviarDesdePanel={Boolean(usuarioActual?.puedeCoordinar || usuarioActual?.rol === "admin")}
+      />
+
       {/* La visita pendiente, arriba (C15): antes quedaba al final, después de notas y encuesta, y en la
           puerta había que bajar toda la ficha para reportarla. */}
       {visitaPendiente && (
@@ -622,6 +631,9 @@ export default function ContactDetailPage({ params }: { params: Promise<{ id: st
 
       {/* Lo que este vecino ha pedido en Escucha Social, con su estado (plan de auditoría de menús, D10). */}
       <LoQueHaPedido contactoId={id} />
+
+      {/* Utilidades y apoyos entregados o solicitados (tinacos, calentadores o cualquier objeto futuro). */}
+      <UtilidadesDelCiudadano contactoId={id} puedeRegistrar={Boolean(detail.canEditData)} avisar={showToast} />
 
       {/* NOTAS CON FECHA Y AUTOR (no se editan ni se borran) */}
       <div className="bg-white p-6 rounded-3xl border border-gray-200 shadow-sm space-y-5">

@@ -25,6 +25,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint . && node scripts/check-module-boundaries.mjs",
     "outbox:run-once": "tsx scripts/outbox/run-once.ts",
+    "whatsapp:worker": "tsx scripts/whatsapp/worker.ts",
     "build": "pnpm --filter @tonala/web build",
     "web:dev": "pnpm --filter @tonala/web dev",
     "web:build": "pnpm --filter @tonala/web build",
@@ -54,10 +55,14 @@
     "vitest": "^3.2.4"
   },
   "dependencies": {
+    "@google/genai": "^3.12.0",
+    "@hapi/boom": "^10.0.1",
+    "@whiskeysockets/baileys": "^7.2.4",
     "argon2": "^0.45.1",
     "dotenv": "^17.4.2",
     "drizzle-orm": "^0.45.2",
     "pg": "^8.22.0",
+    "pino": "^10.4.0",
     "zod": "^4.6.7"
   },
   "description": "Sistema operativo territorial (ERP/CRM) construido como Modular Monolith (Clean Architecture)"

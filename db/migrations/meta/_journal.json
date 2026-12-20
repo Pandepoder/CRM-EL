@@ -218,6 +218,20 @@
       "when": 1790700000000,
       "tag": "0030_logistica",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1790800000000,
+      "tag": "0031_utilidades_del_ciudadano",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1790900000000,
+      "tag": "0032_whatsapp_automatizado",
+      "breakpoints": true
     }
   ]
 }

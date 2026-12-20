@@ -6,7 +6,7 @@ import { and, eq } from "drizzle-orm";
 import { hashPassword } from "@/lib/auth";
 import { generateUniquePersonalSlug } from "@/lib/personal-slug";
 import { getDatabaseClient } from "@/lib/db-client";
-import { schema } from "@tonala/shared/database";
+import { huellaDeTelefono, schema } from "@tonala/shared/database";
 import { checkRateLimit, rateLimitResponse } from "@/lib/rate-limit";
 import { safeErrorMessage } from "@/lib/safe-error";
 import { municipioDelUsuario } from "@/lib/municipio-usuario";
@@ -15,6 +15,7 @@ import { buscarMunicipio } from "@/lib/municipios-jalisco";
 import { registrar, registrarError } from "@/lib/registro";
 import { validarDomicilioDePersona } from "@/lib/domicilio-persona";
 import { validarTelefonoOpcional } from "@/lib/telefono-persona";
+import { encolarAlertaSolicitudBrigada } from "@/lib/whatsapp-servicio";
 
 /**
  * Alta de brigadista desde el QR de una brigada.
@@ -168,6 +169,7 @@ export async function POST(request: Request) {
           email: correo,
           displayName,
           phone: telefono.telefono,
+          phoneHash: huellaDeTelefono(telefono.telefono),
           passwordHash,
           roleId: rolBrigadista.id,
           personalSlug,
@@ -199,6 +201,13 @@ export async function POST(request: Request) {
       }
       throw error;
     }
+
+    void encolarAlertaSolicitudBrigada({
+      solicitudUserId: userId,
+      nombreSolicitante: displayName,
+      anfitrionUserId: anfitrion.id,
+      equipoNombre: equipo?.name ?? null
+    }).catch(() => {});
 
     return NextResponse.json({
       ok: true,

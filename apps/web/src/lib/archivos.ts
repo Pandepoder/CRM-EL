@@ -128,6 +128,24 @@ export async function puedeVerArchivo(nombre: string, userId: string): Promise<b
     if (await veCiudadano(alcance, id)) return true;
   }
 
+  // Adjuntos recibidos por WhatsApp: solo quien puede ver esa conversación (mismo alcance).
+  const adjuntosWa = await db
+    .select({
+      contactId: schema.inboxConversations.contactId,
+      userProfileId: schema.inboxConversations.userProfileId,
+      municipalityId: schema.inboxConversations.municipalityId
+    })
+    .from(schema.inboxMessages)
+    .innerJoin(schema.inboxConversations, eq(schema.inboxMessages.conversationId, schema.inboxConversations.id))
+    .where(eq(schema.inboxMessages.mediaFileName, nombre))
+    .limit(5);
+  for (const a of adjuntosWa) {
+    if (alcance.isMaster) return true;
+    if (alcance.isAdmin && alcance.adminMunicipalityId && a.municipalityId === alcance.adminMunicipalityId) return true;
+    if (a.contactId && (await veCiudadano(alcance, a.contactId))) return true;
+    if (a.userProfileId && (alcance.allowedUserIds ?? []).includes(a.userProfileId)) return true;
+  }
+
   return false;
 }
 

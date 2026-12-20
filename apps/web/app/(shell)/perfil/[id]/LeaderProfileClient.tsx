@@ -13,6 +13,7 @@ import { AccionesDeContacto } from "@/components/AccionesDeContacto";
 import { AvatarPersona } from "@/components/AvatarPersona";
 import { FotoDePerfilEditable } from "@/components/FotoDePerfilEditable";
 import { DomicilioDeLaCuenta, type Domicilio } from "@/components/DomicilioDeLaCuenta";
+import { MiWhatsappPerfil } from "@/components/MiWhatsappPerfil";
 import { avisar } from "@/lib/avisos";
 import type { EquipoDePersona } from "@/lib/equipos-de-persona";
 import type { ActividadDelPerfil, CiudadanoDelPerfil, ResumenDeActividades } from "@/lib/perfil";
@@ -780,6 +781,8 @@ export default function LeaderProfileClient({
               </button>
             </form>
           </div>
+
+          <MiWhatsappPerfil />
         </div>
       )}
     </div>

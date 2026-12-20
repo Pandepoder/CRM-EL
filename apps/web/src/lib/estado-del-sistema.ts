@@ -63,6 +63,7 @@ export type EstadoDelSistema = Readonly<{
   cifrado: { fallosDeDescifrado: number; valoresDistintos: number; ultimoFalloEn: string | null };
   huellasDeTelefonoPendientes: number | null;
   indiceDeCorreo: "unico" | "provisional" | "ninguno" | null;
+  whatsapp?: { status: string; enCola: number; fallidos: number } | null;
   avisos: string[];
 }>;
 
@@ -173,10 +174,30 @@ export async function revisarSistema(): Promise<EstadoDelSistema> {
     );
   }
 
+  let whatsapp: EstadoDelSistema["whatsapp"] = null;
+  try {
+    const { rows } = await db.execute<{ status: string | null; en_cola: number; fallidos: number }>(sql`
+      SELECT
+        (SELECT status FROM whatsapp_accounts ORDER BY created_at LIMIT 1) AS status,
+        (SELECT count(*)::int FROM whatsapp_outbound_queue WHERE status = 'pending') AS en_cola,
+        (SELECT count(*)::int FROM whatsapp_outbound_queue WHERE status = 'dead_letter') AS fallidos
+    `);
+    whatsapp = {
+      status: rows[0]?.status ?? "disconnected",
+      enCola: rows[0]?.en_cola ?? 0,
+      fallidos: rows[0]?.fallidos ?? 0
+    };
+    if (whatsapp.fallidos > 0) {
+      avisos.push(`${whatsapp.fallidos} mensaje(s) de WhatsApp fallaron definitivamente (dead_letter).`);
+    }
+  } catch {
+    // Si la migración 0032 aún no corre, ya lo informó `migraciones`.
+  }
+
   // Faltar migraciones es "error": el código espera tablas o columnas que no están, y las pantallas
   // que las usen van a fallar. Lo demás degrada, pero la aplicación funciona.
   const estado = migraciones && migraciones.pendientes.length > 0 ? "error" : avisos.length > 0 ? "degradado" : "ok";
-  return { estado, base: { ok: true, latenciaMs }, migraciones, outbox, cifrado, huellasDeTelefonoPendientes, indiceDeCorreo, avisos };
+  return { estado, base: { ok: true, latenciaMs }, migraciones, outbox, cifrado, huellasDeTelefonoPendientes, indiceDeCorreo, whatsapp, avisos };
 }
 
 /**

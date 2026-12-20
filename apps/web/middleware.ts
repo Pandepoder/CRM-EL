@@ -9,7 +9,7 @@ import { getEdgeSession } from "@/lib/session-server";
 // la puerta de una casa, así que tiene que verse sin cuenta.
 // Los avisos legales también: el login obliga a aceptarlos y los enlaza, y sin sesión rebotaban al
 // propio login (C8), así que nadie podía leer lo que se le pedía aceptar.
-const publicPaths = new Set(["/", "/login", "/register", "/conoceme", "/terminos", "/privacidad"]);
+const publicPaths = new Set(["/", "/login", "/register", "/conoceme", "/terminos", "/privacidad", "/activar-cuenta"]);
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
@@ -41,7 +41,11 @@ export async function middleware(request: NextRequest) {
 
   if (
     pathname.startsWith("/api/auth") ||
-    pathname.startsWith("/api/public") || 
+    pathname.startsWith("/api/public") ||
+    // Webhook oficial de Meta WhatsApp Cloud API: se protege por firma HMAC-SHA256 en la propia ruta.
+    pathname === "/api/webhooks/whatsapp" ||
+    // Puente interno del worker de WhatsApp: se protege por secreto HMAC derivado en cada ruta.
+    pathname.startsWith("/api/whatsapp/interno/") ||
     // El catálogo de secciones y colonias dejó de ser público: devolvía el
     // conteo de contactos por sección a cualquiera, con o sin sesión. Ninguna
     // página pública lo necesita; el registro ciudadano solo usa

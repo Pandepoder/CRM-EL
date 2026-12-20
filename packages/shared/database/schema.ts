@@ -95,6 +95,13 @@ export const userProfiles = pgTable(
     // Cifrado en reposo, igual que el de los contactos. Un líder necesita poder
     // localizar a la gente de su brigada sin salirse del sistema.
     phone: encryptedText("phone"),
+    /** Huella HMAC del teléfono del integrante (0032), para identificarlo sin descifrar. */
+    phoneHash: text("phone_hash"),
+    /** Huella del WhatsApp verificado desde `/perfil` (0032): solo una cuenta activa por número. */
+    whatsappVerifiedPhoneHash: text("whatsapp_verified_phone_hash"),
+    whatsappVerifiedAt: timestamp("whatsapp_verified_at", { withTimezone: true }),
+    /** Preferencias de alertas por WhatsApp y horario silencioso (0032). */
+    whatsappAlertPrefs: jsonb("whatsapp_alert_prefs"),
     // Municipio al que pertenece la persona. De aquí salen la marca de la aplicación y el
     // municipio con el que abre el mapa: el sistema deja de ser "de Tonalá" y pasa a ser el
     // del municipio de quien lo usa. Sin dato propio se hereda el del equipo; ver
@@ -271,7 +278,13 @@ export const contacts = pgTable(
     exactLongitude: doublePrecision("exact_longitude"),
     // Clave que genera el teléfono por formulario: un doble toque o un reintento tras un corte de
     // señal devuelve el ciudadano ya creado en vez de crear otro. Migración 0021.
-    clientRequestId: uuid("client_request_id")
+    clientRequestId: uuid("client_request_id"),
+    // Consentimiento y actividad en el canal de WhatsApp (migración 0032).
+    whatsappOptIn: boolean("whatsapp_opt_in").notNull().default(false),
+    whatsappOptInAt: timestamp("whatsapp_opt_in_at", { withTimezone: true }),
+    whatsappOptInSource: text("whatsapp_opt_in_source"),
+    whatsappOptOutAt: timestamp("whatsapp_opt_out_at", { withTimezone: true }),
+    whatsappLastInboundAt: timestamp("whatsapp_last_inbound_at", { withTimezone: true })
   },
   (table) => [
     uniqueIndex("contacts_client_request_idx").on(table.clientRequestId).where(sql`${table.clientRequestId} IS NOT NULL`),
@@ -830,6 +843,28 @@ export const inventoryTransactions = pgTable(
   ]
 );
 
+export const whatsappAccounts = pgTable(
+  "whatsapp_accounts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    label: text("label").notNull(),
+    provider: text("provider").notNull().default("baileys"),
+    status: text("status").notNull().default("disconnected"),
+    municipalityId: uuid("municipality_id").references(() => municipalities.id),
+    qrText: text("qr_text"),
+    qrUpdatedAt: timestamp("qr_updated_at", { withTimezone: true }),
+    connectedPhoneEncrypted: encryptedText("connected_phone_encrypted"),
+    connectedPhoneHash: text("connected_phone_hash"),
+    dailyLimit: integer("daily_limit").notNull().default(150),
+    command: text("command"),
+    commandRequestedAt: timestamp("command_requested_at", { withTimezone: true }),
+    lastError: text("last_error"),
+    lastHeartbeatAt: timestamp("last_heartbeat_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  }
+);
+
 export const inboxConversations = pgTable(
   "inbox_conversations",
   {
@@ -841,10 +876,22 @@ export const inboxConversations = pgTable(
     assignedToUserId: uuid("assigned_to_user_id").references(() => userProfiles.id),
     lastMessageAt: timestamp("last_message_at", { withTimezone: true }).notNull().defaultNow(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    // Evolución WhatsApp automatizado (0032): cifrado, alcance y pausa de IA.
+    accountId: uuid("account_id").references(() => whatsappAccounts.id),
+    municipalityId: uuid("municipality_id").references(() => municipalities.id),
+    userProfileId: uuid("user_profile_id").references(() => userProfiles.id),
+    phoneEncrypted: encryptedText("phone_encrypted"),
+    phoneHash: text("phone_hash"),
+    aiPaused: boolean("ai_paused").notNull().default(false),
+    aiPausedUntil: timestamp("ai_paused_until", { withTimezone: true }),
+    unreadCount: integer("unread_count").notNull().default(0)
   },
   (table) => [
     index("inbox_conversations_contact_idx").on(table.contactId),
-    index("inbox_conversations_assigned_to_user_idx").on(table.assignedToUserId)
+    index("inbox_conversations_assigned_to_user_idx").on(table.assignedToUserId),
+    index("inbox_conversations_phone_hash_idx").on(table.phoneHash).where(sql`${table.phoneHash} IS NOT NULL`),
+    index("inbox_conversations_user_profile_idx").on(table.userProfileId).where(sql`${table.userProfileId} IS NOT NULL`),
+    index("inbox_conversations_municipality_idx").on(table.municipalityId).where(sql`${table.municipalityId} IS NOT NULL`)
   ]
 );
 
@@ -858,9 +905,175 @@ export const inboxMessages = pgTable(
     status: text("status").notNull().default("sent"),
     sentByUserId: uuid("sent_by_user_id").references(() => userProfiles.id),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    // Evolución WhatsApp automatizado (0032): contenido cifrado, multimedia e interpretación IA.
+    contentEncrypted: encryptedText("content_encrypted"),
+    providerMessageId: text("provider_message_id"),
+    messageType: text("message_type").notNull().default("text"),
+    mediaFileName: text("media_file_name"),
+    aiIntent: text("ai_intent"),
+    aiConfidence: doublePrecision("ai_confidence"),
+    aiExtractedEncrypted: encryptedText("ai_extracted_encrypted"),
+    deliveryStatus: text("delivery_status"),
+    errorCode: text("error_code")
   },
   (table) => [
-    index("inbox_messages_conversation_idx").on(table.conversationId)
+    index("inbox_messages_conversation_idx").on(table.conversationId),
+    uniqueIndex("inbox_messages_provider_msg_unique").on(table.providerMessageId).where(sql`${table.providerMessageId} IS NOT NULL`),
+    index("inbox_messages_created_at_idx").on(table.conversationId, table.createdAt)
+  ]
+);
+
+export const whatsappLinkCodes = pgTable(
+  "whatsapp_link_codes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id").notNull().references(() => userProfiles.id),
+    codeHash: text("code_hash").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    uniqueIndex("whatsapp_link_codes_hash_unique").on(table.codeHash),
+    index("whatsapp_link_codes_user_idx").on(table.userId)
+  ]
+);
+
+export const accountActivationTokens = pgTable(
+  "account_activation_tokens",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id").notNull().references(() => userProfiles.id),
+    tokenHash: text("token_hash").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").references(() => userProfiles.id),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    uniqueIndex("account_activation_tokens_hash_unique").on(table.tokenHash),
+    index("account_activation_tokens_user_idx").on(table.userId)
+  ]
+);
+
+export const whatsappSessions = pgTable(
+  "whatsapp_sessions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    conversationId: uuid("conversation_id").notNull().references(() => inboxConversations.id),
+    actorUserId: uuid("actor_user_id").references(() => userProfiles.id),
+    flowType: text("flow_type").notNull(),
+    step: text("step").notNull().default("confirmar"),
+    draftEncrypted: encryptedText("draft_encrypted").notNull(),
+    clientRequestId: uuid("client_request_id").notNull().defaultRandom(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [uniqueIndex("whatsapp_sessions_conversation_unique").on(table.conversationId)]
+);
+
+export const whatsappCampaigns = pgTable(
+  "whatsapp_campaigns",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    kind: text("kind").notNull().default("difusion"),
+    municipalityId: uuid("municipality_id").references(() => municipalities.id),
+    messageTemplate: text("message_template").notNull(),
+    segmentFilters: jsonb("segment_filters").notNull().default({}),
+    status: text("status").notNull().default("borrador"),
+    totalTargeted: integer("total_targeted").notNull().default(0),
+    totalSent: integer("total_sent").notNull().default(0),
+    totalFailed: integer("total_failed").notNull().default(0),
+    scheduledFor: timestamp("scheduled_for", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").notNull().references(() => userProfiles.id),
+    approvedByUserId: uuid("approved_by_user_id").references(() => userProfiles.id),
+    approvedAt: timestamp("approved_at", { withTimezone: true }),
+    clientRequestId: uuid("client_request_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    uniqueIndex("whatsapp_campaigns_client_request_unique").on(table.clientRequestId).where(sql`${table.clientRequestId} IS NOT NULL`),
+    index("whatsapp_campaigns_status_sched_idx").on(table.status, table.scheduledFor),
+    index("whatsapp_campaigns_municipality_idx").on(table.municipalityId)
+  ]
+);
+
+export const whatsappAutomationRules = pgTable(
+  "whatsapp_automation_rules",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    kind: text("kind").notNull(),
+    name: text("name").notNull(),
+    municipalityId: uuid("municipality_id").references(() => municipalities.id),
+    messageTemplate: text("message_template").notNull(),
+    month: smallint("month"),
+    day: smallint("day"),
+    sendHour: smallint("send_hour").notNull().default(9),
+    segmentFilters: jsonb("segment_filters").notNull().default({}),
+    enabled: boolean("enabled").notNull().default(false),
+    createdByUserId: uuid("created_by_user_id").references(() => userProfiles.id),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [index("whatsapp_automation_rules_kind_enabled_idx").on(table.kind, table.enabled)]
+);
+
+export const whatsappOutboundQueue = pgTable(
+  "whatsapp_outbound_queue",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    accountId: uuid("account_id").references(() => whatsappAccounts.id),
+    conversationId: uuid("conversation_id").references(() => inboxConversations.id),
+    priority: smallint("priority").notNull().default(3),
+    idempotencyKey: text("idempotency_key").notNull(),
+    recipientPhoneEncrypted: encryptedText("recipient_phone_encrypted").notNull(),
+    recipientPhoneHash: text("recipient_phone_hash").notNull(),
+    messageTextEncrypted: encryptedText("message_text_encrypted").notNull(),
+    mediaFileName: text("media_file_name"),
+    campaignId: uuid("campaign_id").references(() => whatsappCampaigns.id),
+    ruleId: uuid("rule_id").references(() => whatsappAutomationRules.id),
+    contactId: uuid("contact_id").references(() => contacts.id),
+    userProfileId: uuid("user_profile_id").references(() => userProfiles.id),
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    scheduledFor: timestamp("scheduled_for", { withTimezone: true }).notNull().defaultNow(),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
+    lockedAt: timestamp("locked_at", { withTimezone: true }),
+    lockedBy: text("locked_by"),
+    sentAt: timestamp("sent_at", { withTimezone: true }),
+    providerMessageId: text("provider_message_id"),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    uniqueIndex("whatsapp_outbound_queue_idempotency_unique").on(table.idempotencyKey),
+    index("whatsapp_outbound_queue_pending_idx").on(table.status, table.priority, table.scheduledFor),
+    index("whatsapp_outbound_queue_campaign_idx").on(table.campaignId).where(sql`${table.campaignId} IS NOT NULL`)
+  ]
+);
+
+export const whatsappDispatchLog = pgTable(
+  "whatsapp_dispatch_log",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ruleId: uuid("rule_id").references(() => whatsappAutomationRules.id),
+    campaignId: uuid("campaign_id").references(() => whatsappCampaigns.id),
+    recipientType: text("recipient_type").notNull(),
+    recipientId: uuid("recipient_id").notNull(),
+    periodKey: text("period_key").notNull(),
+    outboundQueueId: uuid("outbound_queue_id").references(() => whatsappOutboundQueue.id),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    uniqueIndex("whatsapp_dispatch_log_rule_unique")
+      .on(table.ruleId, table.recipientType, table.recipientId, table.periodKey)
+      .where(sql`${table.ruleId} IS NOT NULL`),
+    uniqueIndex("whatsapp_dispatch_log_campaign_unique")
+      .on(table.campaignId, table.recipientType, table.recipientId)
+      .where(sql`${table.campaignId} IS NOT NULL`)
   ]
 );
 
@@ -888,6 +1101,39 @@ export const contactNotes = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
   },
   (table) => [index("contact_notes_contact_idx").on(table.contactId)]
+);
+
+/**
+ * Utilidades y apoyos ligados a cada ciudadano (migración 0031): tinacos, calentadores, despensas
+ * o cualquier objeto futuro, ya sea importado desde Excel o registrado desde la ficha.
+ */
+export const contactUtilities = pgTable(
+  "contact_utilities",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    contactId: uuid("contact_id").notNull().references(() => contacts.id),
+    itemName: text("item_name").notNull(),
+    quantity: integer("quantity"),
+    folio: text("folio"),
+    requestedAt: timestamp("requested_at", { withTimezone: true }),
+    totalCost: doublePrecision("total_cost"),
+    advanceAmount: doublePrecision("advance_amount"),
+    deliveryStatus: text("delivery_status").notNull().default("pendiente"),
+    notes: encryptedText("notes"),
+    source: text("source").notNull().default("manual"),
+    sourceSheet: text("source_sheet"),
+    createdByUserId: uuid("created_by_user_id").notNull().references(() => userProfiles.id),
+    clientRequestId: uuid("client_request_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    index("contact_utilities_contact_idx").on(table.contactId),
+    index("contact_utilities_item_idx").on(table.itemName),
+    uniqueIndex("contact_utilities_client_request_idx")
+      .on(table.clientRequestId)
+      .where(sql`${table.clientRequestId} IS NOT NULL`)
+  ]
 );
 
 export const socialSurveys = pgTable(

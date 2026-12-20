@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 
 import { type ActorContext } from "@tonala/shared/auth";
-import { schema } from "@tonala/shared/database";
+import { huellaDeTelefono, schema } from "@tonala/shared/database";
 
 import { cuentaGobernada, idDeGeneral, municipioParaUnAdministrador, type CuentaGobernada } from "@/lib/alcance-municipal";
 import { aceptarSolicitud, rechazarSolicitud } from "@/lib/admision";
@@ -171,6 +171,7 @@ export async function crearCuenta(
         email,
         displayName,
         phone: telefono.telefono,
+        phoneHash: huellaDeTelefono(telefono.telefono),
         passwordHash,
         roleId: rol.id,
         personalSlug,

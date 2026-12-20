@@ -91,7 +91,8 @@ export const primaryNavItems: Record<NavSectionKey, NavItemConfig[]> = {
   seguimiento: [
     entrada("/resumen", "resumen", "Resumen", "Resumen"),
     entrada("/analytics", "analytics", "Análisis Demográfico", "Análisis", "El padrón en números"),
-    entrada("/admin-equipos", "admin-equipos", "Equipos", "Equipos")
+    entrada("/admin-equipos", "admin-equipos", "Equipos", "Equipos"),
+    entrada("/whatsapp", "whatsapp", "WhatsApp", "WhatsApp")
     // «Todos los reportes» salió del menú (D2 del plan de auditoría de menús): repetía Incidencias sin dejar
     // actuar, y enseñaba actividades de la Agenda como incidencias. Ahora es la vista «Todas» de Incidencias.
   ],

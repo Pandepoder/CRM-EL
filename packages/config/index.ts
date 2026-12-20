@@ -13,6 +13,20 @@ function enteroOpcional(minimo: number, maximo: number, porOmision: number) {
   );
 }
 
+function textoOpcional(porOmision: string) {
+  return z.preprocess(
+    (valor) => (typeof valor === "string" && valor.trim() === "" ? undefined : valor),
+    z.string().trim().min(1).default(porOmision)
+  );
+}
+
+function textoNullable() {
+  return z.preprocess(
+    (valor) => (typeof valor === "string" && valor.trim() === "" ? undefined : valor),
+    z.string().trim().min(1).optional()
+  );
+}
+
 const privateEnvSchema = z.object({
   DATABASE_URL: z.string().url(),
   POSTGRES_HOST: z.string().min(1),
@@ -28,7 +42,21 @@ const privateEnvSchema = z.object({
   DATABASE_POOL_MAX: enteroOpcional(1, 100, 10),
   DATABASE_CONNECTION_TIMEOUT_MS: enteroOpcional(500, 60_000, 5_000),
   DATABASE_STATEMENT_TIMEOUT_MS: enteroOpcional(1_000, 600_000, 30_000),
-  DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS: enteroOpcional(1_000, 600_000, 60_000)
+  DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS: enteroOpcional(1_000, 600_000, 60_000),
+  // WhatsApp automatizado (opcionales: sin configurar, la app y CI siguen arrancando normal).
+  WHATSAPP_PROVIDER: z.preprocess(
+    (valor) => (typeof valor === "string" && valor.trim() === "" ? undefined : valor),
+    z.enum(["baileys", "meta", "mock"]).default("baileys")
+  ),
+  WHATSAPP_AUTH_DIR: textoOpcional(".whatsapp-auth"),
+  WHATSAPP_DAILY_LIMIT: enteroOpcional(10, 50_000, 150),
+  WHATSAPP_META_ACCESS_TOKEN: textoNullable(),
+  WHATSAPP_META_APP_SECRET: textoNullable(),
+  WHATSAPP_META_VERIFY_TOKEN: textoNullable(),
+  WHATSAPP_META_PHONE_NUMBER_ID: textoNullable(),
+  GEMINI_API_KEY: textoNullable(),
+  GEMINI_MODEL: textoOpcional("gemini-4-hydrogen"),
+  AI_DAILY_MAX_CALLS: enteroOpcional(50, 100_000, 3_000)
 });
 
 const publicEnvSchema = z.object({

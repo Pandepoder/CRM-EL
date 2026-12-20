@@ -81,6 +81,39 @@ services:
     entrypoint: ["sh", "-c", "while true; do pnpm outbox:run-once; sleep ${OUTBOX_POLL_INTERVAL_SECONDS:-10}; done"]
     restart: unless-stopped
 
+  # Worker de WhatsApp (Baileys QR rápido hoy, o Meta Cloud API cuando se cambie WHATSAPP_PROVIDER).
+  # Mantiene la sesión, interpreta mensajes entrantes con IA/reglas, despacha la cola saliente con
+  # ritmo anti-baneo y ejecuta alertas diarias y cumpleaños en hora de Jalisco.
+  whatsapp-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+    container_name: tonala-os-whatsapp-worker
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      web:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgres://${POSTGRES_USER:-tonala}:${POSTGRES_PASSWORD:-tonala_dev_password}@db:5432/${POSTGRES_DB:-tonala_os}
+      - POSTGRES_HOST=db
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-tonala_os}
+      - POSTGRES_USER=${POSTGRES_USER:-tonala}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-tonala_dev_password}
+      - TZ=America/Mexico_City
+      - WHATSAPP_AUTH_DIR=/app/.whatsapp-auth
+      - WHATSAPP_UPLOADS_DIR=/app/apps/web/public/uploads
+      - WHATSAPP_INTERNAL_WEB_URL=http://web:3000
+    volumes:
+      - tonala_os_whatsapp_auth:/app/.whatsapp-auth
+      - tonala_os_uploads:/app/apps/web/public/uploads
+    command: ["pnpm", "whatsapp:worker"]
+    restart: unless-stopped
+
   web:
     build:
       context: .
@@ -182,6 +215,7 @@ services:
 volumes:
   tonala_os_postgres_data:
   tonala_os_uploads:
+  tonala_os_whatsapp_auth:
   tonala_os_backups:
   caddy_data:
   caddy_config:

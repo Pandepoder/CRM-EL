@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { hashPassword } from "@/lib/auth";
 import { generateUniquePersonalSlug } from "@/lib/personal-slug";
 import { getDatabaseClient } from "@/lib/db-client";
-import { schema } from "@tonala/shared/database";
+import { huellaDeTelefono, schema } from "@tonala/shared/database";
 import { eq } from "drizzle-orm";
 import { randomUUID } from "crypto";
 import { checkRateLimit, rateLimitResponse } from "@/lib/rate-limit";
@@ -123,6 +123,7 @@ export async function POST(request: Request) {
       email,
       displayName,
       phone: telefono.telefono,
+      phoneHash: huellaDeTelefono(telefono.telefono),
       passwordHash,
       roleId,
       personalSlug,

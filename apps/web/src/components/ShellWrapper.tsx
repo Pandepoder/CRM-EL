@@ -90,6 +90,8 @@ export function ShellWrapper({ children, userId, userDisplayName, userPhotoUrl, 
     activeNavKey = "admin-incidencias";
   } else if (pathname.startsWith("/escucha-social")) {
     activeNavKey = "escucha-social";
+  } else if (pathname.startsWith("/whatsapp")) {
+    activeNavKey = "whatsapp";
   } else {
     activeNavKey = pathname.split("/")[1] || "resumen";
   }

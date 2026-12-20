@@ -25,6 +25,7 @@ const DIAS_DE_RESUELTAS = 30;
 const MAXIMO_DE_PUNTOS = 2000;
 import { ubicarEnSeccion } from "@/lib/sections-geo-cache";
 import { resolverMunicipio } from "@/lib/municipios-jalisco";
+import { encolarAlertaIncidenciaNueva } from "@/lib/whatsapp-servicio";
 import { withOutbox } from "@/lib/outbox-helper";
 import { randomUUID } from "crypto";
 import { registrarError } from "@/lib/registro";
@@ -281,6 +282,17 @@ export async function POST(request: Request) {
     });
     if (!resultado.ok) return NextResponse.json({ error: "Esta solicitud ya se usó.", code: "solicitud_repetida" }, { status: 409 });
     if (resultado.repetida) return NextResponse.json(resultado.fila, { status: 200 });
+
+    if (newReport) {
+      void encolarAlertaIncidenciaNueva({
+        reportId: newReport.id,
+        titulo: newReport.title,
+        categoria: newReport.category,
+        status: newReport.status,
+        municipalityId: newReport.municipalityId,
+        autorUserId: actor.actorId
+      }).catch(() => {});
+    }
 
     return NextResponse.json(newReport, { status: 201 });
   } catch (error: any) {

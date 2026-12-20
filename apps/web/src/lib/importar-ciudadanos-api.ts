@@ -44,6 +44,7 @@ const esquemaDatos = z.object(Object.fromEntries(COLUMNAS.map((c) => [c.campo, t
 
 export const esquemaRenglon = z.object({
   renglon: z.number().int().min(1).max(1_048_576),
+  hoja: z.string().max(120).optional(),
   datos: esquemaDatos
 });
 

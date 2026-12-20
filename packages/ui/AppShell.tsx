@@ -5,6 +5,7 @@ import {
   Map as MapIcon, 
   Users, 
   BarChart, 
+  MessageCircle,
   MessageSquare, 
   LogOut,
   User,
@@ -80,6 +81,7 @@ const getIconForNavKey = (key: string, size = 18) => {
     case "admin-usuarios": return <Shield size={size} />;
     case "estructura": return <Landmark size={size} />;
     case "inbox": return <Headset size={size} />;
+    case "whatsapp": return <MessageCircle size={size} />;
     case "mapa": return <MapIcon size={size} />;
     case "admin-incidencias": return <AlertTriangle size={size} />;
     case "escucha-social": return <MessageSquare size={size} />;
