@@ -1,0 +1,198 @@
+# WhatsApp automatizado en Jalisco OS
+
+> **ESTADO ACTUAL (TEMPORAL HASTA NUEVO AVISO):**  
+> La conexión activa por omisión usa **Baileys (vinculación gratuita por código QR)** como
+> solución **temporal de arranque rápido** hasta nuevo aviso.  
+> Toda la arquitectura —base de datos (`0032`), permisos, privacidad, intérprete de IA/reglas,
+> cola saliente, alertas, cumpleaños, campañas y webhook firmado (`/api/webhooks/whatsapp`)— está
+> **desacoplada del proveedor** y preparada para migrar a **Meta WhatsApp Cloud API** cambiando
+> únicamente `WHATSAPP_PROVIDER=meta` y 4 variables en `.env`, sin perder conversaciones, reglas
+> ni historial.
+
+---
+
+## 1. Por qué Baileys es temporal y cómo cuidarlo mientras se usa
+
+Baileys se conecta como «Dispositivo vinculado» de WhatsApp (igual que WhatsApp Web). Permite
+operar sin costo de mensajería y sin esperar la verificación empresarial de Meta, pero **no es una
+API oficial**. Para operar sin bloqueos mientras permanezca activo:
+
+1. **Usa un número dedicado de campaña**, nunca el teléfono personal de un coordinador o candidato.
+2. **Respeta el tope diario anti-bloqueo** (`WHATSAPP_DAILY_LIMIT=150` por omisión; ajustable en
+   `/whatsapp → Conexión QR y pruebas`). Las alertas de emergencia (prioridad 1) pueden salir
+   aunque se alcance el tope.
+3. **No hagas envíos masivos en frío** a personas que nunca han escrito o aceptado contacto.
+   El worker aplica ritmo humano aleatorio (**6 a 14 segundos** entre mensajes masivos) y respeta
+   estrictamente `BAJA` / `STOP` / `CANCELAR`.
+4. **Conserva encendido el teléfono de la línea** al menos una vez cada 14 días (regla propia de
+   WhatsApp para dispositivos vinculados). La sesión vive en el volumen de Docker
+   `tonala_os_whatsapp_auth` (en local, `.whatsapp-auth/`, ignorado por Git) y reconecta sola tras
+   reinicios del servidor.
+5. **No abras otro WhatsApp Web ni corras dos workers** apuntando al mismo número al mismo tiempo.
+
+---
+
+## 2. Qué hace el módulo
+
+### Carril 1 · Equipo vinculado (administración, dirección, líderes, capturistas, brigadistas)
+Cada persona vincula su propio WhatsApp una sola vez desde **`/perfil` → Seguridad → «Mi WhatsApp y alertas»**
+generando un código de 6 dígitos y enviando `VINCULAR 123456` al número oficial.
+
+Una vez vinculado, cada mensaje se ejecuta **bajo el mismo rol, municipio y alcance (`UserNetworkScope`)**
+que esa persona tiene en la web:
+
+- **Registrar ciudadanos y apoyos (`contacts` + `contact_utilities`):**  
+  Ejemplo: `Alta María Pérez López, tel 3312345678, calle Hidalgo 45, col. Centro, Tonalá, cumple 14 de mayo, quiere un tinaco`.  
+  El bot resume lo entendido y pide confirmación (`SI`, `NO`, `👍`, `❌`) antes de escribir. Si el
+  teléfono ya existe, avisa en lugar de duplicar (salvo indicación explícita).
+- **Registrar prospectos rápidos (`rapid_activity_prospects`):**  
+  Ejemplo: `Prospecto Don Carlos, líder de colonia El Rosario, interesado en reunión`.
+- **Reportar incidencias en campo (`event_reports`):**  
+  Texto, foto o pin GPS (ubica la sección electoral automáticamente con Turf.js). Si reporta un
+  capturista o brigadista, entra como aviso «por aceptar» respetando la regla de mando.
+- **Registrar peticiones de Escucha Social (`social_listening`):**  
+  Ejemplo: `Petición de vecina en col. Jalisco: pide luminaria en la esquina`.
+- **Consultar agenda y crear cuentas de equipo:**  
+  `/agenda` o «¿qué tengo hoy?»; administración puede crear cuentas o aprobar/rechazar solicitudes
+  (`APROBAR <id>`, `RECHAZAR <id>`). **Nunca se envían contraseñas por WhatsApp:** la persona
+  recibe un enlace temporal de un solo uso hacia `/activar-cuenta?token=...` (vigente 24 h) donde
+  elige su propia contraseña.
+
+### Carril 2 · Ciudadanos / público general
+- **Auto-registro con enlace (`REGISTRO-<slug>`):** captura datos con el mismo principio **sin oráculo**
+  del formulario público (nunca revela si un teléfono ya existía en el padrón).
+- **Solicitud para unirse a brigada (`UNIRME-<slug>`):** crea una solicitud pendiente y dispara
+  alerta inmediata a quien lidera esa estructura.
+- **Reportar una incidencia o petición:** conversación guiada sencilla.
+- **Darse de baja (`BAJA`, `STOP`, `CANCELAR`, `NO MÁS MENSAJES`):** marca `whatsapp_opt_out_at` de
+  inmediato y bloquea futuros envíos masivos o conmemorativos.
+
+### Intérprete híbrido: reglas locales + Gemini multimodal
+- **Sin `GEMINI_API_KEY` (0 pesos):** funcionan de inmediato todos los comandos (`/ayuda`, `/agenda`,
+  `VINCULAR`, `BAJA`, `SI`/`NO`, `APROBAR`/`RECHAZAR`) y el analizador determinista local en español
+  (`whatsapp-dominio.ts`), incluyendo extracción de teléfonos mexicanos, calle, colonia, municipio,
+  sección, cumpleaños y apoyos/utilidades.
+- **Con `GEMINI_API_KEY` (`gemini-4-hydrogen` por omisión):** interpreta mensajes en lenguaje
+  natural libre, **notas de voz (audios)** y **fotos** con esquema JSON estricto, `store: false` y
+  tope diario de llamadas (`AI_DAILY_MAX_CALLS`). Si Gemini falla o no hay llave, cae
+  automáticamente a las reglas locales sin interrumpir el servicio.
+
+### Alertas en tiempo real, cumpleaños y fechas conmemorativas
+Todas corren en hora de Jalisco (`America/Mexico_City`) con horario de respeto (**08:00 a 20:30**,
+excepto emergencias prioridad 1) e idempotencia en `whatsapp_dispatch_log` (nunca envía dos veces
+la misma felicitación el mismo día/año):
+
+- **En tiempo real:** nueva incidencia (prioridad alta/emergencia) y nueva solicitud `UNIRME` para
+  entrar a brigada.
+- **Reglas automáticas pre-cargadas** (encendibles/editables en `/whatsapp → Cumpleaños y alertas`):
+  - **Cumpleaños** diario (09:00; quienes nacieron el 29 de febrero se felicitan el 28 en años no bisiestos).
+  - **Día de las Madres** (10 de mayo, 09:00).
+  - **Navidad** (24 de diciembre, 10:00).
+  - **Año Nuevo** (31 de diciembre, 18:00).
+  - **Agenda matutina del equipo** (08:00).
+  - **Aviso de stock bajo** en almacén (10:00).
+  - Además administración puede agregar cualquier otra fecha fija (Día del Padre, 15 de septiembre, etc.)
+    o lanzar campañas manuales desde `/whatsapp → Conmemorativos y campañas`.
+
+---
+
+## 3. Arquitectura y archivos clave
+
+| Componente | Responsabilidad | Ubicación |
+|---|---|---|
+| Migración y esquema | 8 tablas `whatsapp_*` + columnas aditivas en `user_profiles`, `contacts`, `inbox_conversations`, `inbox_messages` | `db/migrations/0032_whatsapp_automatizado.sql`, `packages/shared/database/schema.ts` |
+| Dominio puro y reglas locales | Normalización `52`/`521`, calendario Jalisco, horario de respeto, plantillas y NLP determinista | `apps/web/src/lib/whatsapp-dominio.ts` |
+| Intérprete multimodal | SDK `@google/genai` (Interactions API, `gemini-4-hydrogen`, `store: false`, respaldo local) | `apps/web/src/lib/whatsapp-ia.ts` |
+| Servicio de negocio | Cuentas, cola cifrada, códigos de 6 dígitos, tokens `/activar-cuenta`, conversaciones acotadas, campañas, reglas y alertas | `apps/web/src/lib/whatsapp-servicio.ts` |
+| Orquestador del bot | Carril equipo vs ciudadano, confirmaciones, GPS→sección, escritura idempotente al CRM | `apps/web/src/lib/whatsapp-bot-servicio.ts` |
+| Puente interno HMAC | Autentica las llamadas entre `whatsapp-worker` y `web` con secreto derivado de `DATABASE_ENCRYPTION_KEY` | `apps/web/src/lib/whatsapp-interno-auth.ts`, `apps/web/app/api/whatsapp/interno/*` |
+| Webhook oficial Meta | Verificación `GET`, firma `X-Hub-Signature-256`, descarga de audio/imagen por Graph API y recibos `statuses` | `apps/web/app/api/webhooks/whatsapp/route.ts` |
+| Worker permanente | Mantiene sesión Baileys (o despacha vía Meta/Mock), drena `whatsapp_outbound_queue` con `FOR UPDATE SKIP LOCKED` y dispara reglas cada 60 s | `scripts/whatsapp/worker.ts` (`pnpm whatsapp:worker`, contenedor `whatsapp-worker`) |
+| Interfaz web | Panel `/whatsapp` (4 pestañas), tarjeta en `/perfil` (Seguridad), insignia en `/crm/contacts/[id]`, página pública `/activar-cuenta` | `apps/web/app/(shell)/whatsapp/*`, `apps/web/src/components/MiWhatsappPerfil.tsx`, `EstadoWhatsappCiudadano.tsx`, `apps/web/app/activar-cuenta/*` |
+
+### Privacidad y seguridad
+- Teléfonos, textos de mensajes nuevos, borradores de conversación y cola saliente se cifran en
+  reposo (`encryptedText`, AES-256-GCM).
+- Las búsquedas en `/whatsapp` viajan por `POST /api/whatsapp/conversaciones/consulta`, nunca en la URL.
+- Los permisos respetan los 6 perfiles (`admin` maestro, admin municipal, dirección, líder, capturista,
+  brigadista): un ID fuera de alcance siempre responde `404`, y las consultas del maestro quedan en
+  `audit_logs` (`master.view`).
+- Las credenciales locales de Baileys (`.whatsapp-auth/`) están en `.gitignore` y nunca se suben al repositorio.
+
+---
+
+## 4. Cómo operarlo hoy (modo temporal Baileys QR)
+
+### En producción (Docker / Hostinger VPS)
+1. Asegúrate de tener al menos `WHATSAPP_PROVIDER=baileys` (es el valor por omisión) y, opcionalmente,
+   `GEMINI_API_KEY=<tu_llave>` en el `.env` del servidor.
+2. Despliega normalmente (`docker compose up -d --build` o `scripts/deploy-live-update.py`).
+   - El servicio `migrate` aplica `0032` y calcula `user_profiles.phone_hash`.
+   - El servicio `whatsapp-worker` arranca en estado `disconnected` esperando tu orden (si ya había
+     una sesión vinculada en el volumen `tonala_os_whatsapp_auth`, reconecta automáticamente).
+3. Entra con una cuenta de administración a **`/whatsapp` → Conexión QR y pruebas** y pulsa
+   **«Conectar / Generar QR»**.
+4. En el celular dedicado abre **WhatsApp → Dispositivos vinculados → Vincular un dispositivo** y
+   escanea el QR que aparece en pantalla.
+5. Para probar el bot sin mandar mensajes reales, usa el **Simulador** en esa misma pestaña.
+
+### En local (desarrollo)
+1. Levanta la base y la app (`pnpm db:start`, `pnpm web:dev`).
+2. En otra terminal corre `pnpm whatsapp:worker`.
+3. Abre `http://localhost:3000/whatsapp` → **Conexión QR y pruebas**.
+
+### Diagnóstico rápido en el VPS
+```bash
+docker compose ps whatsapp-worker
+docker compose logs -f --tail 100 whatsapp-worker
+```
+
+---
+
+## 5. Cómo migrar a Meta WhatsApp Cloud API (cuando se decida dejar el modo temporal)
+
+**No hay que reescribir código, ni correr migraciones, ni perder conversaciones, reglas o cumpleaños.**
+
+### Paso 1 · Preparación en Meta (1 sola vez)
+1. En **Meta Business Suite** verifica tu negocio/organización y abre una app tipo *Business* en
+   **Meta for Developers** agregando el producto **WhatsApp**.
+2. Registra el número dedicado en **WhatsApp Cloud API** (un número que no esté activo en la app
+   móvil de WhatsApp normal; si lo estaba, primero elimina esa cuenta en la app).
+3. Crea un **System User** con permiso `whatsapp_business_messaging` y genera un token permanente.
+4. Registra una tarjeta para pagos en Meta Business (las respuestas dentro de la ventana de 24 h
+   cuando la persona escribe primero son **gratis**; solo se cobran plantillas iniciadas por el
+   negocio: utilidad/alertas y marketing/conmemorativos).
+
+### Paso 2 · Configurar `.env` en el servidor
+Edita `/opt/crm-el/.env` cambiando únicamente estas variables:
+
+```env
+WHATSAPP_PROVIDER=meta
+WHATSAPP_DAILY_LIMIT=1000
+WHATSAPP_META_ACCESS_TOKEN=<token_permanente_system_user>
+WHATSAPP_META_APP_SECRET=<app_secret_de_tu_app_meta>
+WHATSAPP_META_VERIFY_TOKEN=<cadena_aleatoria_larga_que_tu_eliges>
+WHATSAPP_META_PHONE_NUMBER_ID=<phone_number_id_de_meta>
+```
+
+### Paso 3 · Reiniciar y conectar el webhook
+1. Reinicia los contenedores:
+   ```bash
+   docker compose up -d web whatsapp-worker
+   ```
+   Tanto `web` como `whatsapp-worker` sincronizan automáticamente `whatsapp_accounts.provider` de
+   `baileys` a `meta` al detectar el cambio en `.env`.
+2. En **Meta for Developers → WhatsApp → Configuración → Webhook**:
+   - **URL de devolución de llamada:** `https://<tu-dominio>/api/webhooks/whatsapp`
+   - **Token de verificación:** el mismo valor de `WHATSAPP_META_VERIFY_TOKEN`.
+   - Suscríbete al campo **`messages`**.
+3. Verifica en **`/whatsapp` → Conexión** que aparezca la insignia **«Meta oficial»** y envía un
+   mensaje de prueba al número.
+
+### Paso 4 · Limpieza opcional al retirar Baileys definitivamente
+- Una vez operando estable en Meta, puedes desvincular el celular anterior y, cuando ya no se
+  necesite el respaldo temporal, eliminar el volumen `tonala_os_whatsapp_auth` y las dependencias
+  `@whiskeysockets/baileys` / `@hapi/boom` / `pino`.
+- **Nunca borres** `whatsapp-worker`, las tablas `whatsapp_*` ni `/api/whatsapp/*`: en modo Meta,
+  `whatsapp-worker` sigue siendo quien despacha la cola saliente (`whatsapp_outbound_queue`) y
+  ejecuta las reglas programadas cada minuto (cumpleaños, fechas conmemorativas, agenda y stock).

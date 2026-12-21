@@ -98,7 +98,27 @@ function telefonoParaMeta(telefono: string): string {
 
 async function asegurarCuenta() {
   const [existente] = await db.select().from(schema.whatsappAccounts).orderBy(schema.whatsappAccounts.createdAt).limit(1);
-  if (existente) return existente;
+  if (existente) {
+    if (existente.provider !== env.private.WHATSAPP_PROVIDER) {
+      const [actualizada] = await db
+        .update(schema.whatsappAccounts)
+        .set({
+          provider: env.private.WHATSAPP_PROVIDER,
+          status: "disconnected",
+          qrText: null,
+          command: null,
+          lastError: null,
+          updatedAt: new Date()
+        })
+        .where(eq(schema.whatsappAccounts.id, existente.id))
+        .returning();
+      console.log(
+        `[whatsapp-worker] Proveedor actualizado automáticamente: ${existente.provider} -> ${env.private.WHATSAPP_PROVIDER}`
+      );
+      return actualizada ?? existente;
+    }
+    return existente;
+  }
   const [creada] = await db
     .insert(schema.whatsappAccounts)
     .values({
@@ -541,8 +561,16 @@ async function main() {
       await actualizarCuenta(cuenta.id, { status: "disconnected", qrText: null, lastHeartbeatAt: new Date() });
       console.log("[whatsapp-worker] Sin sesión vinculada todavía. Esperando clic en «Conectar / Generar QR» desde /whatsapp.");
     }
+  } else if (cuenta.provider === "meta") {
+    const metaLista = Boolean(env.private.WHATSAPP_META_ACCESS_TOKEN && env.private.WHATSAPP_META_PHONE_NUMBER_ID);
+    await actualizarCuenta(cuenta.id, {
+      status: metaLista ? "connected" : "disconnected",
+      qrText: null,
+      lastError: metaLista ? null : "Faltan WHATSAPP_META_ACCESS_TOKEN o WHATSAPP_META_PHONE_NUMBER_ID en .env.",
+      lastHeartbeatAt: new Date()
+    });
   } else {
-    await actualizarCuenta(cuenta.id, { status: "connected", lastHeartbeatAt: new Date() });
+    await actualizarCuenta(cuenta.id, { status: "connected", qrText: null, lastError: null, lastHeartbeatAt: new Date() });
   }
 
   let ultimoScheduler = 0;

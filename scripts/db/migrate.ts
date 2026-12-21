@@ -3,7 +3,12 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { loadAppEnv } from "../../packages/config/index.js";
-import { asegurarCorreoUnicoSinMayusculas, rellenarHuellasDeTelefono, rellenarHuellasDeTelefonoDeUsuarios } from "./backfill-phone-hash.js";
+import {
+  asegurarCorreoUnicoSinMayusculas,
+  rellenarHuellasDeTelefono,
+  rellenarHuellasDeTelefonoDeUsuarios,
+  rellenarHuellasWhatsapp
+} from "./backfill-phone-hash.js";
 import { consultaDeConteoEnGeneral, TABLAS_CON_MUNICIPIO } from "../../packages/shared/database/municipios.js";
 import { estadoDeAdministracion, nombrarMaestroSiFalta, type ResultadoDelMaestro } from "./administracion.js";
 
@@ -30,6 +35,8 @@ async function tareasPosteriores(connectionString: string) {
     console.log("Huellas de teléfono:", huellas);
     const huellasUsuarios = await rellenarHuellasDeTelefonoDeUsuarios(pool);
     console.log("Huellas de teléfono (cuentas):", huellasUsuarios);
+    const huellasWa = await rellenarHuellasWhatsapp(pool);
+    console.log("Huellas de teléfono (whatsapp):", huellasWa);
     if (huellas.ilegibles > 0) {
       console.warn(
         `  ${huellas.ilegibles} teléfono(s) no se pudieron descifrar con la llave actual y quedan sin huella. ` +

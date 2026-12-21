@@ -169,22 +169,30 @@ try {
     }
   }
 
-  // Las huellas del telefono (migracion 0019) salen de una subllave derivada de la llave de
-  // cifrado: con la llave nueva dejan de coincidir. Se borran en la misma transaccion y
-  // `pnpm db:migrate` las vuelve a calcular con la llave nueva. Mientras tanto el alta publica
-  // revisa aparte las filas sin huella, asi que no deja pasar duplicados; solo va mas lenta.
-  const { rows: tieneHuella } = await cliente.query(
-    `SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'contacts' AND column_name = 'phone_hash'`
-  );
+  // Las huellas del teléfono (0019 y 0032) salen de una subllave derivada de la llave de
+  // cifrado: con la llave nueva dejan de coincidir. Se borran en la misma transacción y
+  // `pnpm db:migrate` vuelve a calcular las de `contacts` y `user_profiles` con la llave nueva.
+  const columnasHuella = [
+    ["contacts", "phone_hash"],
+    ["user_profiles", "phone_hash"],
+    ["inbox_conversations", "phone_hash"],
+    ["whatsapp_accounts", "connected_phone_hash"]
+  ] as const;
+
   let huellasBorradas = 0;
-  if (tieneHuella.length > 0) {
+  for (const [tabla, columna] of columnasHuella) {
+    const { rows: existe } = await cliente.query(
+      `SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2`,
+      [tabla, columna]
+    );
+    if (existe.length === 0) continue;
     const { rowCount } = await cliente.query(
       confirmado
-        ? "UPDATE contacts SET phone_hash = NULL WHERE phone_hash IS NOT NULL"
-        : "SELECT 1 FROM contacts WHERE phone_hash IS NOT NULL"
+        ? `UPDATE ${citar(tabla)} SET ${citar(columna)} = NULL WHERE ${citar(columna)} IS NOT NULL`
+        : `SELECT 1 FROM ${citar(tabla)} WHERE ${citar(columna)} IS NOT NULL`
     );
-    huellasBorradas = rowCount ?? 0;
+    huellasBorradas += rowCount ?? 0;
   }
 
   if (confirmado) {

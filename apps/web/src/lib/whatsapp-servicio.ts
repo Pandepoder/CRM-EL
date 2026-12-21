@@ -77,13 +77,41 @@ async function auditar(
 
 export async function asegurarCuentaPrincipalWhatsapp() {
   const db = getDatabaseClient();
-  const [existente] = await db.select().from(wa).orderBy(wa.createdAt).limit(1);
-  if (existente) return existente;
-
   const proveedorEnv = process.env.WHATSAPP_PROVIDER?.trim();
-  const provider: ProveedorWhatsapp =
-    proveedorEnv === "meta" || proveedorEnv === "mock" ? proveedorEnv : "baileys";
+  const proveedorEsperado: ProveedorWhatsapp | null =
+    proveedorEnv === "baileys" || proveedorEnv === "meta" || proveedorEnv === "mock" ? proveedorEnv : null;
+  const provider: ProveedorWhatsapp = proveedorEsperado ?? "baileys";
   const dailyLimit = Math.max(10, Math.min(50_000, Number(process.env.WHATSAPP_DAILY_LIMIT || "150") || 150));
+
+  const [existente] = await db.select().from(wa).orderBy(wa.createdAt).limit(1);
+  if (existente) {
+    // Si cambió WHATSAPP_PROVIDER en .env (p. ej. al migrar del modo temporal Baileys QR a Meta Cloud API),
+    // sincroniza el registro automáticamente sin intervención manual en base de datos.
+    if (proveedorEsperado && existente.provider !== proveedorEsperado) {
+      const metaLista =
+        proveedorEsperado === "meta" &&
+        Boolean(process.env.WHATSAPP_META_ACCESS_TOKEN?.trim() && process.env.WHATSAPP_META_PHONE_NUMBER_ID?.trim());
+      const nuevoEstado =
+        proveedorEsperado === "mock" || metaLista ? "connected" : "disconnected";
+      const [actualizada] = await db
+        .update(wa)
+        .set({
+          provider: proveedorEsperado,
+          status: nuevoEstado,
+          qrText: null,
+          command: null,
+          lastError:
+            proveedorEsperado === "meta" && !metaLista
+              ? "Faltan WHATSAPP_META_ACCESS_TOKEN o WHATSAPP_META_PHONE_NUMBER_ID en .env."
+              : null,
+          updatedAt: new Date()
+        })
+        .where(eq(wa.id, existente.id))
+        .returning();
+      return actualizada ?? existente;
+    }
+    return existente;
+  }
 
   const [creada] = await db
     .insert(wa)

@@ -81,9 +81,9 @@ services:
     entrypoint: ["sh", "-c", "while true; do pnpm outbox:run-once; sleep ${OUTBOX_POLL_INTERVAL_SECONDS:-10}; done"]
     restart: unless-stopped
 
-  # Worker de WhatsApp (Baileys QR rápido hoy, o Meta Cloud API cuando se cambie WHATSAPP_PROVIDER).
+  # Worker de WhatsApp (Baileys QR TEMPORAL hasta nuevo aviso, o Meta Cloud API al cambiar WHATSAPP_PROVIDER=meta).
   # Mantiene la sesión, interpreta mensajes entrantes con IA/reglas, despacha la cola saliente con
-  # ritmo anti-baneo y ejecuta alertas diarias y cumpleaños en hora de Jalisco.
+  # ritmo anti-baneo y ejecuta alertas diarias y cumpleaños en hora de Jalisco. Ver docs/WHATSAPP_AUTOMATIZADO.md.
   whatsapp-worker:
     build:
       context: .

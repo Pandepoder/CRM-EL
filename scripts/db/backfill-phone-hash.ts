@@ -172,12 +172,60 @@ export async function asegurarCorreoUnicoSinMayusculas(pool: pg.Pool): Promise<s
   return [];
 }
 
+/**
+ * Recalcula huellas de teléfono en `inbox_conversations` y `whatsapp_accounts` (0032) cuando
+ * faltan (por ejemplo tras rotar `DATABASE_ENCRYPTION_KEY` con `pnpm db:rotate-key`).
+ */
+export async function rellenarHuellasWhatsapp(pool: pg.Pool): Promise<ResultadoDelRelleno> {
+  let conHuellaNueva = 0;
+  let ilegibles = 0;
+  let sinDigitos = 0;
+
+  const tablas = [
+    { tabla: "inbox_conversations", colTel: "phone_encrypted", colHash: "phone_hash" },
+    { tabla: "whatsapp_accounts", colTel: "connected_phone_encrypted", colHash: "connected_phone_hash" }
+  ] as const;
+
+  for (const { tabla, colTel, colHash } of tablas) {
+    const { rows } = await pool.query<{ id: string; tel: string }>(
+      `SELECT id::text AS id, ${colTel} AS tel
+         FROM ${tabla}
+        WHERE ${colHash} IS NULL AND ${colTel} IS NOT NULL`
+    );
+    for (const fila of rows) {
+      const telefono = decryptData(fila.tel);
+      if (esValorCifrado(telefono)) {
+        ilegibles += 1;
+        continue;
+      }
+      const huella = huellaDeTelefono(telefono);
+      if (!huella) {
+        sinDigitos += 1;
+        continue;
+      }
+      const { rowCount } = await pool.query(
+        `UPDATE ${tabla} SET ${colHash} = $1 WHERE id = $2::uuid AND ${colTel} = $3 AND ${colHash} IS NULL`,
+        [huella, fila.id, fila.tel]
+      );
+      conHuellaNueva += rowCount ?? 0;
+    }
+  }
+
+  return { conHuellaNueva, ilegibles, sinDigitos };
+}
+
 if (process.argv[1] && process.argv[1].endsWith("backfill-phone-hash.ts")) {
   const env = loadAppEnv();
   const pool = new pg.Pool({ connectionString: env.private.DATABASE_URL });
-  rellenarHuellasDeTelefono(pool)
-    .then((resultado) => {
-      console.log("Huellas de teléfono:", resultado);
+  Promise.all([
+    rellenarHuellasDeTelefono(pool),
+    rellenarHuellasDeTelefonoDeUsuarios(pool),
+    rellenarHuellasWhatsapp(pool)
+  ])
+    .then(([contactos, usuarios, whatsapp]) => {
+      console.log("Huellas de teléfono (contacts):", contactos);
+      console.log("Huellas de teléfono (user_profiles):", usuarios);
+      console.log("Huellas de teléfono (whatsapp):", whatsapp);
       return pool.end();
     })
     .catch(async (error) => {

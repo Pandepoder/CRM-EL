@@ -444,11 +444,15 @@ Siguen existiendo solo para que un enlace o marcador viejo no se rompa.
 
 ### WhatsApp · `/whatsapp`
 
-- **Para qué:** conectar la línea oficial de WhatsApp (por QR rápido con Baileys o Meta Cloud API), ver y
+- **Estado del proveedor (temporal hasta nuevo aviso):** la conexión por QR con **Baileys** es una
+  solución **temporal** para operar de inmediato con un número dedicado. La arquitectura ya incluye
+  el adaptador y webhook firmado para migrar a **Meta WhatsApp Cloud API** cambiando únicamente
+  `WHATSAPP_PROVIDER=meta` y sus 4 credenciales en `.env` (ver `docs/WHATSAPP_AUTOMATIZADO.md`).
+- **Para qué:** conectar la línea oficial de WhatsApp (QR temporal Baileys o Meta Cloud API), ver y
   responder conversaciones dentro del alcance, probar el intérprete de IA/comandos, crear y aprobar campañas
   conmemorativas y activar cumpleaños automáticos y alertas operativas.
 - **Quién entra:** `admin`, `direction`, `territorial_coordinator` (`capacidades.ts`, `MANDO`). Las pestañas de
-  campañas, reglas automáticas y conexión QR son solo para administración.
+  campañas, reglas automáticas y conexión/pruebas son solo para administración.
 - **Quién ve qué:** el maestro ve todas las conversaciones (si abre la de un ciudadano queda en `audit_logs` con
   `master.view`); la administración municipal, las de su municipio y su gente; dirección y líder, solo las de
   ciudadanos o integrantes dentro de su alcance (`contactosVisibles` / `allowedUserIds`). Un id fuera de alcance
@@ -460,6 +464,7 @@ Siguen existiendo solo para que un enlace o marcador viejo no se rompa.
 - **En otras pantallas:** «Mi WhatsApp y alertas» en `/perfil` (pestaña Seguridad, cualquier rol) para vincular el
   WhatsApp propio con código de 6 dígitos y configurar preferencias de alertas; insignia y envío rápido en la ficha
   del ciudadano (`/crm/contacts/[id]`).
+- **Guía completa y migración a Meta:** `docs/WHATSAPP_AUTOMATIZADO.md`.
 - **Archivos:** `whatsapp/page.tsx`, `WhatsappClient.tsx`, `components/MiWhatsappPerfil.tsx`,
   `components/EstadoWhatsappCiudadano.tsx`, `app/activar-cuenta/*`, `lib/whatsapp-dominio.ts`,
   `lib/whatsapp-ia.ts`, `lib/whatsapp-servicio.ts`, `lib/whatsapp-bot-servicio.ts`, `scripts/whatsapp/worker.ts`.
@@ -471,3 +476,14 @@ Siguen existiendo solo para que un enlace o marcador viejo no se rompa.
   `whatsapp_outbound_queue`, `whatsapp_dispatch_log` y columnas aditivas en `user_profiles`, `contacts`,
   `inbox_conversations` e `inbox_messages`).
 - **Pruebas:** `src/lib/whatsapp-dominio.test.ts`, `tests/whatsapp-automatizado.test.ts`.
+
+### Activar cuenta · `/activar-cuenta` (pública)
+
+- **Para qué:** pantalla pública donde una persona cuya cuenta fue creada o aprobada desde WhatsApp elige su
+  propia contraseña usando un enlace temporal de un solo uso (`?token=…`, vigencia 24 h), sin que ninguna
+  contraseña viaje jamás por chat.
+- **Quién entra:** pública (`publicPaths` en `middleware.ts`), protegida por token aleatorio guardado como hash
+  SHA-256 en `account_activation_tokens` y con límite de intentos por IP.
+- **Archivos:** `app/activar-cuenta/page.tsx`, `app/activar-cuenta/ActivarCuentaClient.tsx`,
+  `app/api/public/activar-cuenta/route.ts`.
+- **Pruebas:** `tests/whatsapp-automatizado.test.ts` (un solo uso, expiración y rechazo al reintentar).

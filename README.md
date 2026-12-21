@@ -59,7 +59,9 @@
 - **Registro rápido:** «usar mi ubicación» llena el domicilio, la sección se filtra por municipio y el teléfono repetido se avisa al escribirlo.
 - **Resumen por meta propia:** medallas por los días de la semana con la meta cumplida, no por lugar en la lista.
 - **Reportar un problema:** desde el menú o desde el propio aviso de error, en tres toques y con captura opcional; administración lo revisa en «Problemas reportados» y la persona ve la respuesta.
-- Detalle, decisiones y pruebas: [`docs/PLAN_EXPERIENCIA_SENCILLA.md`](docs/PLAN_EXPERIENCIA_SENCILLA.md).
+- **Directorio e importación Excel:** alta rápida en campo, utilidades y apoyos por ciudadano (`contact_utilities`) e importador `.xlsx` multi-hoja con mapeo manual y geocodificación OSM (`/crm/importar`).
+- **WhatsApp automatizado (`/whatsapp`, modo QR temporal hasta nuevo aviso):** recepción e interpretación de mensajes (reglas locales + Gemini multimodal opcional con audios y fotos), altas/apoyos/incidencias con confirmación, vinculación del equipo por código de 6 dígitos en `/perfil`, activación segura en `/activar-cuenta`, alertas en tiempo real, cumpleaños y fechas conmemorativas. Opera temporalmente con Baileys (QR gratuito) y está listo para migrar a Meta Cloud API cambiando `WHATSAPP_PROVIDER=meta` en `.env`. Ver [`docs/WHATSAPP_AUTOMATIZADO.md`](docs/WHATSAPP_AUTOMATIZADO.md).
+- Detalle, decisiones y pruebas: [`docs/PLAN_EXPERIENCIA_SENCILLA.md`](docs/PLAN_EXPERIENCIA_SENCILLA.md) y [`docs/WHATSAPP_AUTOMATIZADO.md`](docs/WHATSAPP_AUTOMATIZADO.md).
 
 ---
 
@@ -299,7 +301,7 @@ La base dañada se conserva como `tonala_os_antes` hasta que decidas borrarla.
    sesiones abiertas falla):
 
    ```bash
-   docker compose stop web outbox-worker backup
+   docker compose stop web outbox-worker whatsapp-worker backup
    ```
 
 2. Restaura en una base nueva:
@@ -325,7 +327,7 @@ La base dañada se conserva como `tonala_os_antes` hasta que decidas borrarla.
 5. Arranca de nuevo:
 
    ```bash
-   docker compose start web outbox-worker backup
+   docker compose start web outbox-worker whatsapp-worker backup
    ```
 
 `/api/health` debe responder `"status":"ok"`. Si faltara alguna migración
@@ -378,6 +380,7 @@ docker run --rm -v tonala_os_uploads:/data -v "$PWD":/out alpine tar czf /out/up
 | Comando | Descripción |
 | :--- | :--- |
 | `pnpm web:dev` | Inicia el servidor Next.js en modo desarrollo con Hot-Reload. |
+| `pnpm whatsapp:worker` | Inicia el worker de WhatsApp (QR temporal Baileys o Meta Cloud API), cola saliente y alertas/cumpleaños. |
 | `pnpm build` | Compila la aplicación completa para producción y optimiza rutas. |
 | `pnpm typecheck` | Valida todos los tipos TypeScript del monorepo sin compilar. |
 | `pnpm db:start` | Levanta PostgreSQL en Docker en el puerto local configurado. |

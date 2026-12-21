@@ -11,6 +11,7 @@ Antes de cambiar una pantalla, lee su ficha en [docs/MAPA_DE_PANTALLAS.md](docs/
 | Para | Comando |
 |---|---|
 | Base local (Docker, `127.0.0.1:54329`) | `pnpm db:start` |
+| Worker de WhatsApp (QR temporal Baileys / Meta) | `pnpm whatsapp:worker` |
 | Lo mismo que CI (typecheck, lint, fronteras de módulos, todas las pruebas) | `pnpm validate` |
 | Compilar | `pnpm web:build` (detén antes el servidor de desarrollo) |
 | CI en una base vacía y desechable (solo local) | `node scripts/local/como-ci.mjs` |
@@ -93,7 +94,7 @@ Lo que no se ve no existe: un id fuera del alcance o mal formado responde **404*
 | Avisos y celebración | `apps/web/src/lib/avisos.ts`, `components/CapaDeAvisos.tsx`, `components/CapaDeCelebracion.tsx` |
 | Cola sin señal | `apps/web/src/lib/cola-de-envios.ts` |
 | Glosario «¿Qué es esto?» | `apps/web/src/components/QueEsEsto.tsx` |
-| Planes y decisiones | `docs/PLAN_AUDITORIA_MENUS.md`, `docs/PLAN_EXPERIENCIA_SENCILLA.md`, `docs/adr/` |
+| Planes y decisiones | `docs/PLAN_AUDITORIA_MENUS.md`, `docs/PLAN_EXPERIENCIA_SENCILLA.md`, `docs/WHATSAPP_AUTOMATIZADO.md` (Baileys QR temporal hasta nuevo aviso), `docs/adr/` |
 
 ## Recetas (cada una con su prueba)
 

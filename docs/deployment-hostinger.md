@@ -33,13 +33,24 @@ Esta guía describe cómo desplegar Tonalá OS en un VPS de Hostinger utilizando
 
 ## Arquitectura del Despliegue
 
-- **db**: PostgreSQL 16
+- **db**: PostgreSQL 16 (atado a `127.0.0.1:54329` para no exponerse a internet).
+- **migrate**: aplica migraciones pendientes (`0000`..`0032`) y recalcula huellas de teléfono antes de arrancar los demás servicios.
+- **outbox-worker**: procesa en segundo plano el outbox transaccional.
+- **whatsapp-worker**: mantiene la conexión de WhatsApp, despacha la cola saliente con ritmo anti-bloqueo y ejecuta las reglas programadas (cumpleaños, fechas conmemorativas, agenda y stock bajo). Persiste la sesión QR en el volumen `tonala_os_whatsapp_auth`.
 - **web**: Next.js Standalone, que incluye la API y el cliente web en un solo contenedor, construido vía un multistage `Dockerfile`.
+- **backup**: vuelca `pg_dump` comprimido a diario en `tonala_os_backups`.
 - **caddy**: Caddy Server actúa como proxy inverso en el puerto 80/443. Si el dominio está configurado correctamente en la variable `$DOMAIN`, solicitará los certificados de Let's Encrypt automáticamente.
+
+## WhatsApp automatizado (modo QR temporal hasta nuevo aviso)
+
+- Por omisión `WHATSAPP_PROVIDER=baileys` usa vinculación gratuita por código QR como **solución temporal** hasta migrar a Meta WhatsApp Cloud API. Al desplegar, `whatsapp-worker` espera en estado `disconnected` hasta que administración pulse **«Conectar / Generar QR»** en `/whatsapp` (si ya había sesión guardada en `tonala_os_whatsapp_auth`, reconecta automáticamente).
+- **IA opcional:** agrega `GEMINI_API_KEY` en `.env` para interpretar lenguaje natural, notas de voz y fotos con `gemini-4-hydrogen`. Sin ella funcionan todos los comandos y reglas locales sin costo.
+- **Migración futura a Meta:** cambia `WHATSAPP_PROVIDER=meta` y agrega las 4 variables `WHATSAPP_META_*` en `.env`; el paso a paso completo vive en [`docs/WHATSAPP_AUTOMATIZADO.md`](WHATSAPP_AUTOMATIZADO.md).
 
 ## Monitoreo
 
 - Logs del servidor web: `docker compose logs -f web`
+- Logs del worker de WhatsApp: `docker compose logs -f whatsapp-worker`
 - Logs de Caddy (para verificar SSL): `docker compose logs -f caddy`
 - Endpoint de Healthcheck: `https://tudominio.com/api/health`
 

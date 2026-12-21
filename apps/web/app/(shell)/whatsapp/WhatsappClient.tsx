@@ -1093,17 +1093,31 @@ export default function WhatsappClient({
       {esAdmin && (
         <div role="tabpanel" aria-labelledby="wa-tab-conexion" hidden={tab !== "conexion"}>
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* Tarjeta QR */}
+            {/* Tarjeta de conexión (modo temporal QR Baileys o Meta Cloud API) */}
             <div className="lg:col-span-6 bg-white rounded-3xl border border-gray-200 p-5 shadow-sm space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <QrCode size={18} className="text-emerald-600" aria-hidden="true" />
-                  <h2 className="font-black text-base text-gray-900">Conectar WhatsApp por QR</h2>
+                  <h2 className="font-black text-base text-gray-900">
+                    {cuenta?.provider === "meta" ? "Conexión oficial · Meta Cloud API" : "Conectar WhatsApp por QR"}
+                  </h2>
                 </div>
                 <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 uppercase">
-                  {cuenta?.provider ?? "baileys"}
+                  {cuenta?.provider === "meta" ? "Meta oficial" : cuenta?.provider === "mock" ? "Pruebas" : "Baileys · Temporal"}
                 </span>
               </div>
+
+              {(cuenta?.provider ?? "baileys") === "baileys" && (
+                <div className="p-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-xs text-sky-950 space-y-1">
+                  <p className="font-extrabold">Modo temporal por QR (hasta nuevo aviso)</p>
+                  <p className="leading-relaxed">
+                    Esta conexión gratuita funciona para operar de inmediato con un <strong>número dedicado de campaña</strong> (no personal)
+                    y tope diario moderado. Cuando decidan pasar a <strong>Meta WhatsApp Cloud API</strong>, solo se cambia{" "}
+                    <code className="font-mono bg-sky-100 px-1 rounded">WHATSAPP_PROVIDER=meta</code> y sus 4 credenciales en{" "}
+                    <code className="font-mono bg-sky-100 px-1 rounded">.env</code> sin perder historial ni reglas.
+                  </p>
+                </div>
+              )}
 
               {!cuenta?.workerActivo && (
                 <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
@@ -1119,7 +1133,17 @@ export default function WhatsappClient({
                 <p className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800">{cuenta.lastError}</p>
               )}
 
-              {cuenta?.qrDataUrl ? (
+              {cuenta?.provider === "meta" ? (
+                <div className="p-5 rounded-2xl bg-emerald-50 border border-emerald-200 space-y-1.5">
+                  <p className="font-black text-sm text-emerald-950">
+                    {cuenta.status === "connected" ? "Meta WhatsApp Cloud API activa" : "Faltan credenciales de Meta en .env"}
+                  </p>
+                  <p className="text-xs text-emerald-900">
+                    Webhook configurado en <code className="font-mono bg-emerald-100 px-1 rounded">/api/webhooks/whatsapp</code> · Enviados hoy:{" "}
+                    <strong>{cuenta.enviadosHoy}</strong> / {cuenta.dailyLimit} · En cola: <strong>{cuenta.enCola}</strong>
+                  </p>
+                </div>
+              ) : cuenta?.qrDataUrl ? (
                 <div className="flex flex-col items-center p-4 rounded-2xl bg-slate-50 border border-gray-200 space-y-3">
                   <img src={cuenta.qrDataUrl} alt="Código QR para vincular WhatsApp" className="w-60 h-60 rounded-xl bg-white p-2 border border-gray-200" />
                   <p className="text-xs text-center text-gray-700 font-semibold max-w-xs">
@@ -1141,32 +1165,34 @@ export default function WhatsappClient({
                 </div>
               )}
 
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  disabled={ejecutandoCmd}
-                  onClick={() => void handleComandoCuenta("connect")}
-                  className="flex-1 min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
-                >
-                  Conectar / Generar QR
-                </button>
-                <button
-                  type="button"
-                  disabled={ejecutandoCmd}
-                  onClick={() => void handleComandoCuenta("disconnect")}
-                  className="min-h-[44px] px-4 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 text-xs font-bold text-gray-800 cursor-pointer disabled:opacity-50"
-                >
-                  Desconectar
-                </button>
-                <button
-                  type="button"
-                  disabled={ejecutandoCmd}
-                  onClick={() => void handleComandoCuenta("reset_auth")}
-                  className="min-h-[44px] px-4 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-800 cursor-pointer disabled:opacity-50"
-                >
-                  Cambiar número
-                </button>
-              </div>
+              {cuenta?.provider !== "meta" && (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={ejecutandoCmd}
+                    onClick={() => void handleComandoCuenta("connect")}
+                    className="flex-1 min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    Conectar / Generar QR
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ejecutandoCmd}
+                    onClick={() => void handleComandoCuenta("disconnect")}
+                    className="min-h-[44px] px-4 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 text-xs font-bold text-gray-800 cursor-pointer disabled:opacity-50"
+                  >
+                    Desconectar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ejecutandoCmd}
+                    onClick={() => void handleComandoCuenta("reset_auth")}
+                    className="min-h-[44px] px-4 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-800 cursor-pointer disabled:opacity-50"
+                  >
+                    Cambiar número
+                  </button>
+                </div>
+              )}
 
               <div className="pt-3 border-t border-gray-100 flex flex-wrap items-end gap-2">
                 <div className="flex-1 min-w-[160px]">
