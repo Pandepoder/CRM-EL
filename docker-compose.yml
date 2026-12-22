@@ -156,11 +156,13 @@ services:
       - YOUTUBE_CANAL_ID=${YOUTUBE_CANAL_ID:-}
       - YOUTUBE_VIDEOS_OCULTOS=${YOUTUBE_VIDEOS_OCULTOS:-}
       - PORT=3000
-    # /api/upload escribe en `process.cwd()/public/uploads` y cwd es /app.
+    # /api/upload escribe en `process.cwd()/public/uploads`. El server.js de Next
+    # (standalone) hace chdir a su carpeta, así que cwd es /app/apps/web, no /app.
+    # Es la misma ruta que monta el worker de WhatsApp: los dos comparten fotos.
     # Sin este volumen las fotos y videos de incidencias viven solo dentro del
     # contenedor y desaparecen en cada `docker compose up --build`.
     volumes:
-      - tonala_os_uploads:/app/public/uploads
+      - tonala_os_uploads:/app/apps/web/public/uploads
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 30s

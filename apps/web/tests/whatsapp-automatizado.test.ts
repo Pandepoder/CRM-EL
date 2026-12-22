@@ -313,6 +313,256 @@ describe("WhatsApp automatizado: permisos, privacidad, bot, alertas y migración
     expect(segunda.encolados).toBe(0);
   });
 
+  // ---------------------------------------------------------------------------------------------
+  // Arreglos de la revisión del 2026-12-21: quién puede qué por el bot y qué se guarda en claro.
+  // ---------------------------------------------------------------------------------------------
+
+  /** Liga el WhatsApp de una persona de la estructura sin pasar por VINCULAR. */
+  async function ligarWhatsapp(p: Persona, tel: string) {
+    const cliente = await db();
+    await cliente
+      .update(schema.userProfiles)
+      .set({ whatsappVerifiedPhoneHash: huellaDeTelefono(tel), whatsappVerifiedAt: new Date() })
+      .where(eq(schema.userProfiles.id, x.u[p]));
+  }
+  const bot = async (tel: string, text: string, extra: { latitude?: number; longitude?: number } = {}) =>
+    (await import("@/lib/whatsapp-bot-servicio")).procesarMensajeEntranteWhatsapp({ fromPhone: tel, text, modoSimulacion: true, ...extra });
+
+  it("la conexión del QR y el simulador son solo del maestro; el simulador no se hace pasar por nadie", async () => {
+    const rutaCuenta = await import("../app/api/whatsapp/cuenta/route");
+    const rutaSimular = await import("../app/api/whatsapp/simular/route");
+    const simular = (telefono: string) =>
+      rutaSimular.POST(new Request("http://localhost/api/whatsapp/simular", { method: "POST", body: JSON.stringify({ telefono, texto: "hola" }) }));
+    const ordenar = () =>
+      rutaCuenta.POST(new Request("http://localhost/api/whatsapp/cuenta", { method: "POST", body: JSON.stringify({ command: "disconnect" }) }));
+
+    // La administración municipal no ve ni toca la línea de todo el estado, ni usa el simulador.
+    for (const p of ["AT", "AZ"] as const) {
+      como(p);
+      expect((await rutaCuenta.GET()).status).toBe(403);
+      expect((await ordenar()).status).toBe(403);
+      expect((await simular("3355500099")).status).toBe(403);
+    }
+
+    como("MA");
+    const rCuentaMaestro = await rutaCuenta.GET();
+    expect(rCuentaMaestro.status).toBe(200);
+    // «Pasos para encender WhatsApp» cuenta cuántas personas del equipo ya ligaron su WhatsApp.
+    const resumen = (await rCuentaMaestro.json()) as { equipoTotal: number; equipoVinculado: number };
+    expect(resumen.equipoTotal).toBeGreaterThan(0);
+    expect(resumen.equipoVinculado).toBeGreaterThanOrEqual(0);
+    expect(resumen.equipoVinculado).toBeLessThanOrEqual(resumen.equipoTotal);
+    // Un ciudadano del padrón o la cuenta de otra persona: rechazado, sin escribir nada a su nombre.
+    expect((await simular("3311002200")).status).toBe(400);
+    await ligarWhatsapp("L2", "3355500010");
+    expect((await simular("3355500010")).status).toBe(400);
+    // Un número que no es de nadie sí sirve, y el uso queda en la auditoría a nombre del maestro.
+    const rLibre = await simular("3355500099");
+    expect(rLibre.status).toBe(200);
+    const { conversationId } = (await rLibre.json()) as { conversationId: string };
+    const cliente = await db();
+    const [auditoria] = await cliente
+      .select({ actorUserId: schema.auditLogs.actorUserId })
+      .from(schema.auditLogs)
+      .where(sql`${schema.auditLogs.action} = 'whatsapp.simulation' AND ${schema.auditLogs.entityId} = ${conversationId}`);
+    expect(auditoria?.actorUserId).toBe(x.u.MA);
+  });
+
+  it("VINCULAR: 5 intentos por hora por número y un solo código vivo por persona", async () => {
+    const rutaVincular = await import("../app/api/whatsapp/vincular/route");
+    for (let i = 0; i < 5; i++) {
+      expect((await bot("3355500020", `VINCULAR ${100000 + i}`)).respuesta).toContain("venció o no existe");
+    }
+    expect((await bot("3355500020", "VINCULAR 100009")).respuesta).toContain("Demasiados intentos");
+
+    como("K1");
+    const { codigo: viejo } = (await (await rutaVincular.POST()).json()) as { codigo: string };
+    const { codigo: nuevo } = (await (await rutaVincular.POST()).json()) as { codigo: string };
+    expect((await bot("3355500021", `VINCULAR ${viejo}`)).respuesta).toContain("venció o no existe");
+    expect((await bot("3355500021", `VINCULAR ${nuevo}`)).respuesta).toContain("vinculado");
+  });
+
+  it("el brigadista no registra apoyos por el bot y su prospecto no guarda teléfono ni calle", async () => {
+    await ligarWhatsapp("M1", "3355500030");
+    const cliente = await db();
+
+    expect((await bot("3355500030", "Alta Laura Pérez Gómez, tel 3377001122, calle Morelos 45, col. Centro, Tonalá")).intencion).toBe("crear_ciudadano");
+    expect((await bot("3355500030", "SI")).respuesta).toContain("prospecto");
+    const { rows: prospectos } = await cliente.execute<{ fila: string }>(sql`
+      SELECT row_to_json(p)::text AS fila FROM rapid_activity_prospects p WHERE created_by_user_id = ${x.u.M1}
+    `);
+    expect(prospectos.length).toBe(1);
+    expect(prospectos[0]!.fila).not.toMatch(/3377|Morelos/);
+
+    expect((await bot("3355500030", "apoyo tinaco para 3311002200")).intencion).toBe("registrar_utilidad");
+    expect((await bot("3355500030", "SI")).respuesta).toContain("Solo consulta");
+    const { rows: apoyos } = await cliente.execute<{ n: number }>(sql`
+      SELECT count(*)::int AS n FROM contact_utilities WHERE contact_id = ${contactoTonalaId}
+    `);
+    expect(apoyos[0]?.n).toBe(0);
+  });
+
+  it("aprobar por el bot: el que invitó no decide; el líder del equipo y la administración del municipio sí", async () => {
+    const cliente = await db();
+    const pendiente = async (nombre: string) => {
+      const id = crypto.randomUUID();
+      await cliente.insert(schema.userProfiles).values({
+        id,
+        email: `zz-pend-${id.slice(0, 6)}@prueba.local`,
+        displayName: nombre,
+        roleId: (await cliente.select({ id: schema.roles.id }).from(schema.roles).where(eq(schema.roles.key, "visit_responsible")))[0]!.id,
+        status: "pending",
+        municipality: "Tonalá",
+        invitedByUserId: x.u.M2
+      });
+      await cliente.insert(schema.teamMembers).values({ teamId: x.t.B1, userId: id });
+      return id;
+    };
+    const p1 = await pendiente("zz Pendiente Uno");
+    const p2 = await pendiente("zz Pendiente Dos");
+    await ligarWhatsapp("M2", "3355500040");
+    await ligarWhatsapp("L1", "3355500041");
+    await ligarWhatsapp("AT", "3355500042");
+    await ligarWhatsapp("AZ", "3355500043");
+
+    // M2 compartió su QR, pero no manda sobre nadie; la administración de Zapopan no ve Tonalá.
+    expect((await bot("3355500040", `APROBAR ${p1.slice(0, 8)}`)).respuesta).toContain("No encontré");
+    expect((await bot("3355500043", `APROBAR ${p1.slice(0, 8)}`)).respuesta).toContain("No encontré");
+    // El líder del equipo y la administración de su municipio sí.
+    expect((await bot("3355500041", `APROBAR ${p1.slice(0, 8)}`)).respuesta).toContain("Aprobaste");
+    expect((await bot("3355500042", `APROBAR ${p2.slice(0, 8)}`)).respuesta).toContain("Aprobaste");
+  });
+
+  it("peticiones e incidencias por el bot: sin datos de contacto en claro, municipio de su lugar y ubicación real", async () => {
+    await ligarWhatsapp("L1", "3355500041");
+    const cliente = await db();
+
+    // Petición que menciona otro municipio y trae teléfono y calle del vecino.
+    expect((await bot("3355500041", "peticion vecino de calle Hidalgo 99 col. Centro Zapopan pide poda, su tel 33 1234 5678")).intencion).toBe("registrar_peticion");
+    await bot("3355500041", "SI");
+    const { rows: peticiones } = await cliente.execute<{ fila: string; municipality_id: string | null }>(sql`
+      SELECT row_to_json(s)::text AS fila, s.municipality_id FROM social_listening s WHERE created_by_user_id = ${x.u.L1}
+    `);
+    expect(peticiones.length).toBe(1);
+    expect(peticiones[0]!.fila).not.toMatch(/1234|5678|Hidalgo 99/);
+    // La llave es la de quien la anota (Tonalá), no la del municipio que menciona el texto.
+    expect(peticiones[0]!.municipality_id).toBe(tonalaId);
+
+    // Incidencia sin ubicación: no cae en un punto inventado; la pide y espera.
+    const rInc = await bot("3355500041", "incidencia bache enorme frente a la escuela");
+    expect(rInc.respuesta).toContain("ubicación");
+    expect((await bot("3355500041", "SI")).respuesta).toContain("ubicación");
+    const { rows: sinUbicacion } = await cliente.execute<{ n: number }>(sql`
+      SELECT count(*)::int AS n FROM event_reports WHERE created_by_user_id = ${x.u.L1}
+    `);
+    expect(sinUbicacion[0]?.n).toBe(0);
+    expect((await bot("3355500041", "", { latitude: 20.65, longitude: -103.3 })).respuesta).toContain("Confirma la incidencia");
+    await bot("3355500041", "SI");
+    const { rows: conUbicacion } = await cliente.execute<{ latitude: number; longitude: number }>(sql`
+      SELECT latitude, longitude FROM event_reports WHERE created_by_user_id = ${x.u.L1}
+    `);
+    expect(conUbicacion.length).toBe(1);
+    expect(Number(conUbicacion[0]!.latitude)).toBeCloseTo(20.65);
+    expect(Number(conUbicacion[0]!.longitude)).toBeCloseTo(-103.3);
+  });
+
+  it("baja: «no más mensajes» da de baja y cancela lo que ya estaba en la cola; «cancelar» con borrador abierto no", async () => {
+    const cliente = await db();
+    const { encolarMensajeWhatsapp } = await import("@/lib/whatsapp-servicio");
+    const vecino = async (tel: string) => {
+      const id = crypto.randomUUID();
+      await cliente.insert(schema.contacts).values({
+        id,
+        displayName: `zz Vecino ${tel.slice(-4)}`,
+        phone: tel,
+        phoneHash: huellaDeTelefono(tel),
+        municipality: "Tonalá",
+        municipalityId: tonalaId,
+        createdByUserId: x.u.L1,
+        actualContactUserId: x.u.L1,
+        createdAt: new Date(),
+        whatsappOptIn: true
+      });
+      return id;
+    };
+
+    const v1 = await vecino("3355500050");
+    const pendiente = await encolarMensajeWhatsapp({
+      telefono: "3355500050",
+      mensaje: "Campaña que salía al rato",
+      idempotencyKey: `prueba-baja-${crypto.randomUUID()}`,
+      priority: 5,
+      contactId: v1
+    });
+    expect(pendiente.encolado).toBe(true);
+    expect((await bot("3355500050", "No más mensajes")).intencion).toBe("baja");
+    const [ficha] = await cliente.select({ baja: schema.contacts.whatsappOptOutAt }).from(schema.contacts).where(eq(schema.contacts.id, v1));
+    expect(ficha?.baja).not.toBeNull();
+    const [fila] = await cliente
+      .select({ status: schema.whatsappOutboundQueue.status })
+      .from(schema.whatsappOutboundQueue)
+      .where(eq(schema.whatsappOutboundQueue.id, pendiente.queueId!));
+    expect(fila?.status).toBe("cancelled");
+
+    // «Cancelar» mientras hay un registro a medias cancela el registro, no da de baja.
+    const v2 = await vecino("3355500051");
+    await bot("3355500051", "1");
+    expect((await bot("3355500051", "Cancelar")).respuesta).toContain("Cancelado");
+    const [ficha2] = await cliente.select({ baja: schema.contacts.whatsappOptOutAt }).from(schema.contacts).where(eq(schema.contacts.id, v2));
+    expect(ficha2?.baja).toBeNull();
+    // Sin nada abierto, «cancelar» sí es baja.
+    expect((await bot("3355500051", "cancelar")).intencion).toBe("baja");
+  });
+
+  it("al vecino desconocido no se le promete seguimiento falso; una emergencia lleva al 911 y avisa a quien atiende", async () => {
+    const rInc = await bot("3355500060", "hay un bache enorme en mi calle");
+    expect(rInc.respuesta).not.toMatch(/coordinador .* ya lo tiene|ya turnamos/i);
+    const rEme = await bot("3355500061", "emergencia hay un incendio en la esquina");
+    expect(rEme.respuesta).toContain("911");
+
+    // El aviso va al maestro y a la administración del municipio, no a la de otro municipio.
+    const cliente = await db();
+    for (const [p, tel] of [["AT", "3355500042"], ["AZ", "3355500043"]] as const) {
+      await cliente
+        .update(schema.userProfiles)
+        .set({ phone: tel, whatsappVerifiedPhoneHash: huellaDeTelefono(tel), whatsappVerifiedAt: new Date() })
+        .where(eq(schema.userProfiles.id, x.u[p]));
+    }
+    const { encolarAvisoMensajeCiudadano } = await import("@/lib/whatsapp-servicio");
+    const avisados = await encolarAvisoMensajeCiudadano({ conversationId: rEme.conversationId, municipalityId: tonalaId, emergencia: true });
+    expect(avisados).toBeGreaterThanOrEqual(1);
+    const destinos = await cliente
+      .select({ userProfileId: schema.whatsappOutboundQueue.userProfileId, priority: schema.whatsappOutboundQueue.priority })
+      .from(schema.whatsappOutboundQueue)
+      .where(sql`${schema.whatsappOutboundQueue.idempotencyKey} LIKE ${`aviso-ciudadano:${rEme.conversationId}:%`}`);
+    expect(destinos.map((d) => d.userProfileId)).toContain(x.u.AT);
+    expect(destinos.map((d) => d.userProfileId)).not.toContain(x.u.AZ);
+    expect(destinos.every((d) => d.priority === 1)).toBe(true);
+  });
+
+  it("una campaña municipal aprobada por el maestro no sale de su municipio", async () => {
+    const { crearCampanaWhatsapp, aprobarYEncolarCampana } = await import("@/lib/whatsapp-servicio");
+    const { resolveUserNetworkScope } = await import("@/lib/network-hierarchy");
+    const creada = await crearCampanaWhatsapp(x.actor("AT"), await resolveUserNetworkScope(x.u.AT), {
+      name: "zz campaña de Tonalá",
+      kind: "difusion",
+      messageTemplate: "Hola {nombre}, te saluda el equipo.",
+      segmentFilters: {}
+    });
+    expect(creada.ok).toBe(true);
+    const campaignId = (creada as { campaignId: string }).campaignId;
+    const aprobada = await aprobarYEncolarCampana(x.actor("MA"), await resolveUserNetworkScope(x.u.MA), campaignId);
+    expect(aprobada.ok).toBe(true);
+
+    const cliente = await db();
+    const { rows } = await cliente.execute<{ municipality_id: string | null }>(sql`
+      SELECT c.municipality_id FROM whatsapp_outbound_queue q JOIN contacts c ON c.id = q.contact_id
+      WHERE q.campaign_id = ${campaignId}
+    `);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.municipality_id === tonalaId)).toBe(true);
+  });
+
   it("las restricciones CHECK de la migración 0032 rechazan valores fuera de catálogo", async () => {
     const cliente = await db();
     await expect(

@@ -30,6 +30,13 @@ describe("credenciales del Administrador Maestro", () => {
     process.env = { ...entornoOriginal };
   });
 
+  it("no acepta la contraseña de ejemplo de las plantillas .env", () => {
+    process.env.ADMIN_EMAIL = "admin@ejemplo.invalid";
+    process.env.ADMIN_PASSWORD = "REEMPLAZA_CON_UNA_CONTRASENA_SEGURA";
+
+    expect(() => resolveMasterAdminCredentials()).toThrow(/valor de ejemplo/);
+  });
+
   it("no acepta ninguna otra variable como respaldo de ADMIN_PASSWORD", () => {
     process.env.ADMIN_EMAIL = "admin@ejemplo.invalid";
     process.env.SEED_USER_PASSWORD = "contrasena-de-los-fixtures";

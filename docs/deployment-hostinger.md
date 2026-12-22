@@ -18,13 +18,16 @@ Esta guía describe cómo desplegar Tonalá OS en un VPS de Hostinger utilizando
 
 2. **Configurar Variables de Entorno**
    ```bash
-   cp .env.example .env
-   # Edita el .env según corresponda
+   cp .env.production.example .env
+   # Cambia CADA valor que diga REEMPLAZA:
+   #   SESSION_SECRET            -> openssl rand -base64 32
+   #   DATABASE_ENCRYPTION_KEY   -> openssl rand -hex 16   (guárdala aparte: sin ella el padrón no se descifra)
+   #   POSTGRES_PASSWORD y ADMIN_PASSWORD -> contraseñas largas y distintas
    ```
-   Asegúrate de configurar en el entorno (o en `.env` en la misma carpeta):
-   - `DOMAIN=tudominio.com` (Para que Caddy genere los certificados SSL)
-   - `DATABASE_URL=postgres://tonala:LA_MISMA_DE_ARRIBA@db:5432/tonala_os`
-   - Claves de autenticación como `SESSION_SECRET`
+   El sistema **no arranca** si alguno se queda con el valor de ejemplo (`REEMPLAZA…` o `change-me`).
+   Configura también `DOMAIN=tudominio.com` (para que Caddy genere los certificados). La primera vez prepara la
+   base con `docker compose run --rm migrate pnpm db:bootstrap`. Para actualizar después, usa
+   `python scripts/deploy-live-update.py`.
 
 3. **Levantar los Servicios**
    ```bash
@@ -43,7 +46,7 @@ Esta guía describe cómo desplegar Tonalá OS en un VPS de Hostinger utilizando
 
 ## WhatsApp automatizado (modo QR temporal hasta nuevo aviso)
 
-- Por omisión `WHATSAPP_PROVIDER=baileys` usa vinculación gratuita por código QR como **solución temporal** hasta migrar a Meta WhatsApp Cloud API. Al desplegar, `whatsapp-worker` espera en estado `disconnected` hasta que administración pulse **«Conectar / Generar QR»** en `/whatsapp` (si ya había sesión guardada en `tonala_os_whatsapp_auth`, reconecta automáticamente).
+- Por omisión `WHATSAPP_PROVIDER=baileys` usa vinculación gratuita por código QR como **solución temporal** hasta migrar a Meta WhatsApp Cloud API. Al desplegar, `whatsapp-worker` espera en estado `disconnected` hasta que el administrador maestro pulse **«Conectar WhatsApp»** en `/whatsapp` → «Conexión QR y pruebas» (si ya había sesión guardada en `tonala_os_whatsapp_auth`, reconecta automáticamente).
 - **IA opcional:** agrega `GEMINI_API_KEY` en `.env` para interpretar lenguaje natural, notas de voz y fotos con `gemini-4-hydrogen`. Sin ella funcionan todos los comandos y reglas locales sin costo.
 - **Migración futura a Meta:** cambia `WHATSAPP_PROVIDER=meta` y agrega las 4 variables `WHATSAPP_META_*` en `.env`; el paso a paso completo vive en [`docs/WHATSAPP_AUTOMATIZADO.md`](WHATSAPP_AUTOMATIZADO.md).
 

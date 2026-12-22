@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { loadAppEnv, loadPublicEnv } from "./index.js";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { loadAppEnv, loadPublicEnv, motivoSiValorDeEjemplo } from "./index.js";
 
 const validEnv = {
   DATABASE_URL: "postgres://tonala:secret@localhost:54329/tonala_os",
@@ -70,5 +74,33 @@ describe("environment validation", () => {
   it("does not require private variables for public env loading", () => {
     expect(loadPublicEnv({ NEXT_PUBLIC_APP_NAME: "Tonala OS", NEXT_PUBLIC_APP_ENV: "local", NODE_ENV: "test" }))
       .toEqual({ NEXT_PUBLIC_APP_NAME: "Tonala OS", NEXT_PUBLIC_APP_ENV: "local" });
+  });
+});
+
+describe("secretos de ejemplo de las plantillas .env", () => {
+  const leerPlantilla = (archivo: string) =>
+    Object.fromEntries(
+      fs
+        .readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..", archivo), "utf8")
+        .split(/\r?\n/)
+        .filter((l) => /^[A-Z_]+=/.test(l))
+        .map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1).replace(/^"|"$/g, "")])
+    ) as Record<string, string>;
+
+  it("rechaza los secretos de .env.production.example tal como vienen", () => {
+    const p = leerPlantilla(".env.production.example");
+    for (const nombre of ["SESSION_SECRET", "DATABASE_ENCRYPTION_KEY", "ADMIN_PASSWORD"]) {
+      expect(motivoSiValorDeEjemplo(nombre, p[nombre], { NEXT_PUBLIC_APP_ENV: "production" })).toContain(nombre);
+    }
+  });
+
+  it("el «change-me» de desarrollo solo se rechaza en producción", () => {
+    const d = leerPlantilla(".env.example");
+    expect(motivoSiValorDeEjemplo("SESSION_SECRET", d.SESSION_SECRET, { NEXT_PUBLIC_APP_ENV: "production" })).not.toBeNull();
+    expect(motivoSiValorDeEjemplo("SESSION_SECRET", d.SESSION_SECRET, { NEXT_PUBLIC_APP_ENV: "local" })).toBeNull();
+  });
+
+  it("un secreto de verdad pasa", () => {
+    expect(motivoSiValorDeEjemplo("SESSION_SECRET", "q9Zr0mN4wE2cV8bT6yU1iO3pA5sD7fG9hJ2kL4", { NEXT_PUBLIC_APP_ENV: "production" })).toBeNull();
   });
 });

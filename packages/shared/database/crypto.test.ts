@@ -124,6 +124,13 @@ describe("cifrado del PII", () => {
 
     expect(() => encryptData("dato")).toThrow(/placeholder/);
   });
+
+  it("rechaza la llave de ejemplo de .env.production.example (tiene más de 32 caracteres)", () => {
+    process.env.DATABASE_ENCRYPTION_KEY = "REEMPLAZA_CON_openssl_rand_-hex_16";
+    olvidarLlaveDeCifrado();
+
+    expect(() => encryptData("dato")).toThrow(/valor de ejemplo/);
+  });
 });
 
 describe("huella del teléfono", () => {

@@ -12,7 +12,9 @@ import {
   extraerSlugUnirme,
   interpretarConReglas,
   jidATelefono,
+  quitarDatosDeContacto,
   renderizarPlantilla,
+  siguienteMomentoPermitido,
   telefonoAJidBaileys,
   telefonoNacional10,
   telefonoParaMeta,
@@ -145,5 +147,35 @@ describe("whatsapp-dominio: comandos rápidos e intérprete determinista", () =>
     expect(extraerRespuestaConfirmacion("❌")).toBe("no");
     expect(extraerCodigoVinculacion("VINCULAR 482910.")).toBe("482910");
     expect(aclaroGuardarRepetido("Alta Ana Ruiz 3311223344 Tonalá guardar aunque se repita")).toBe(true);
+  });
+});
+
+describe("quitarDatosDeContacto", () => {
+  it("quita teléfonos en cualquier formato, correos y el domicilio reconocido", () => {
+    const dom = { domicilio: "calle Hidalgo 12" };
+    expect(quitarDatosDeContacto("pide poda 33 1234 5678 calle Hidalgo 12", dom)).toBe("pide poda [teléfono] [domicilio]");
+    expect(quitarDatosDeContacto("(33) 1234-5678 urgente")).toBe("[teléfono] urgente");
+    expect(quitarDatosDeContacto("+52 1 33-1234-5678 y ana@x.com")).toBe("[teléfono] y [correo]");
+    expect(quitarDatosDeContacto("tel 3312345678.")).toBe("tel [teléfono].");
+  });
+
+  it("deja en paz números que no son teléfonos", () => {
+    expect(quitarDatosDeContacto("folio 12345 sección 2410, 3 tinacos")).toBe("folio 12345 sección 2410, 3 tinacos");
+  });
+});
+
+describe("siguienteMomentoPermitido y palabras de baja", () => {
+  it("de noche pasa a las 8 de la mañana en Jalisco; de día se queda igual", () => {
+    // 23:30 en Jalisco (UTC-6) = 05:30 UTC del día siguiente.
+    const noche = new Date("2026-12-22T05:30:00Z");
+    expect(siguienteMomentoPermitido(noche).toISOString()).toBe("2026-12-22T14:00:00.000Z");
+    const dia = new Date("2026-12-22T18:15:00Z");
+    expect(siguienteMomentoPermitido(dia)).toEqual(dia);
+  });
+
+  it("CANCELAR y «no más mensajes» son baja", () => {
+    expect(esComandoBaja("CANCELAR")).toBe(true);
+    expect(esComandoBaja("No más mensajes")).toBe(true);
+    expect(esComandoBaja("cancelar mi cita de mañana")).toBe(false);
   });
 });

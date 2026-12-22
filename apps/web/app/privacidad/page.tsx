@@ -47,7 +47,17 @@ export default function PrivacidadPage() {
             </section>
 
             <section>
-              <h2 className="text-xl font-semibold text-gray-900">4. Responsabilidad de los Operadores (Capturistas)</h2>
+              <h2 className="text-xl font-semibold text-gray-900">4. Mensajes por WhatsApp</h2>
+              <p>
+                Si escribes a la línea oficial de WhatsApp, guardamos tu número y tus mensajes cifrados para responderte y
+                darle seguimiento a lo que pidas. Los mensajes pasan por WhatsApp (Meta), que es quien los entrega. Para entender
+                lo que escribes o dictas en una nota de voz, el texto y el audio pueden enviarse a Google Gemini, un servicio de
+                inteligencia artificial, solo para interpretarlos. Si respondes <strong>BAJA</strong> dejamos de enviarte mensajes.
+              </p>
+            </section>
+
+            <section>
+              <h2 className="text-xl font-semibold text-gray-900">5. Responsabilidad de los Operadores (Capturistas)</h2>
               <p>
                 Todo usuario con acceso al sistema actúa como un <strong>encargado</strong> de tratamiento de datos. 
                 Está estrictamente prohibida la extracción, captura de pantalla no autorizada, o difusión de información ciudadana. 

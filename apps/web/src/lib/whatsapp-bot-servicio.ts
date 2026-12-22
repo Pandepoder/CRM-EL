@@ -11,11 +11,13 @@ import { registrarCiudadano } from "@/lib/alta-ciudadano";
 import { permissionChecker } from "@/lib/api-helpers";
 import { hashPassword } from "@/lib/auth";
 import { veCiudadano } from "@/lib/contact-visibility";
+import { registrarUtilidadDeContacto } from "@/lib/utilidades-ciudadano-servicio";
 import { getDatabaseClient } from "@/lib/db-client";
 import { crearCuenta, rolesQuePuedeDar } from "@/lib/gobierno-de-cuentas";
 import { buscarMunicipio, resolverMunicipio } from "@/lib/municipios-jalisco";
 import { municipioDelUsuario } from "@/lib/municipio-usuario";
 import { resolveUserNetworkScope, type UserNetworkScope } from "@/lib/network-hierarchy";
+import { puedeEditarEquipo } from "@/lib/permisos-equipos";
 import { permissionsForRole } from "@/lib/permissions";
 import { generateUniquePersonalSlug } from "@/lib/personal-slug";
 import { recordatoriosDe } from "@/lib/recordatorios";
@@ -28,6 +30,7 @@ import {
   extraerRespuestaConfirmacion,
   extraerSlugRegistro,
   extraerSlugUnirme,
+  quitarDatosDeContacto,
   telefonoNacional10,
   textoAyudaEquipo,
   textoBienvenidaCiudadano,
@@ -37,10 +40,12 @@ import {
 import { interpretarMensajeWhatsapp } from "@/lib/whatsapp-ia";
 import {
   asegurarCuentaPrincipalWhatsapp,
+  cancelarPendientesPorBaja,
   consumirCodigoVinculacion,
   crearEnlaceActivacionCuenta,
   encolarAlertaIncidenciaNueva,
   encolarAlertaSolicitudBrigada,
+  encolarAvisoMensajeCiudadano,
   encolarMensajeWhatsapp,
   urlBaseDeLaApp
 } from "@/lib/whatsapp-servicio";
@@ -62,7 +67,39 @@ export type MensajeEntranteWhatsapp = {
   accountId?: string | undefined;
   /** Cuando viene del simulador en `/whatsapp`, devuelve la respuesta sin encolar a un número externo. */
   modoSimulacion?: boolean | undefined;
+  /** Quién opera el simulador (el maestro): cada mensaje de prueba queda en la auditoría a su nombre. */
+  simuladoPor?: string | undefined;
 };
+
+/**
+ * El simulador guarda de verdad lo que el bot hace, así que no puede usarse para hacerse pasar por otra
+ * persona: solo con el WhatsApp vinculado de quien lo opera o con un número que no sea de ninguna cuenta
+ * ni de ningún ciudadano del padrón. Devuelve el motivo del rechazo, o `null` si el número sirve.
+ */
+export async function motivoSiTelefonoDeSimulacionAjeno(telefono: string, operadorUserId: string): Promise<string | null> {
+  const tel10 = telefonoNacional10(telefono);
+  if (!tel10) return "Escribe un teléfono de 10 dígitos.";
+  const huellas = variantesDeTelefono(tel10).map((v) => huellaDeTelefono(v)).filter((h): h is string => Boolean(h));
+  const db = getDatabaseClient();
+  const [cuenta] = await db
+    .select({ id: schema.userProfiles.id })
+    .from(schema.userProfiles)
+    .where(
+      and(
+        sql`${schema.userProfiles.id} <> ${operadorUserId}`,
+        or(inArray(schema.userProfiles.whatsappVerifiedPhoneHash, huellas), inArray(schema.userProfiles.phoneHash, huellas))
+      )
+    )
+    .limit(1);
+  if (cuenta) return "Ese número es de otra cuenta del sistema. Para probar usa tu propio WhatsApp vinculado o un número de prueba que no sea de nadie.";
+  const [ciudadano] = await db
+    .select({ id: schema.contacts.id })
+    .from(schema.contacts)
+    .where(inArray(schema.contacts.phoneHash, huellas))
+    .limit(1);
+  if (ciudadano) return "Ese número es de un ciudadano del padrón. Para probar usa un número de prueba que no sea de nadie.";
+  return null;
+}
 
 export type ResultadoMensajeEntrante = {
   ok: true;
@@ -180,6 +217,21 @@ async function limpiarSesion(conversationId: string) {
   await getDatabaseClient().delete(sessions).where(eq(sessions.conversationId, conversationId));
 }
 
+function textoConfirmarIncidencia(e: EntidadesExtraidas, detalle: string, conFoto: boolean): string {
+  return [
+    "🚧 *Confirma la incidencia:*",
+    `• Tipo: *${e.categoriaIncidencia || "incidencia"}*`,
+    `• Detalle: ${detalle}`,
+    e.municipio ? `• Municipio: ${e.municipio}${e.seccion ? ` (Sección ${e.seccion})` : ""}` : null,
+    "• Ubicación: recibida ✅",
+    conFoto ? "• Foto adjunta: sí ✅" : null,
+    "",
+    "Responde *SI* para registrar o *NO* para cancelar."
+  ]
+    .filter((x): x is string => Boolean(x))
+    .join("\n");
+}
+
 function actorDesdeAlcance(alcance: UserNetworkScope): ActorContext {
   return createAuthenticatedActor({
     actorId: alcance.userId,
@@ -231,15 +283,16 @@ async function ejecutarBorradorConfirmado(
         .insert(schema.rapidActivityProspects)
         .values({
           prospectName: nombre,
-          locationText: [e.domicilio, e.colonia, municipioFinal].filter(Boolean).join(", ") || null,
+          // Estas columnas no van cifradas: solo colonia y municipio, nunca teléfono ni calle.
+          locationText: [e.colonia, municipioFinal].filter(Boolean).join(", ") || null,
           commitments: e.articuloApoyo ? `Solicita apoyo: ${e.articuloApoyo}` : null,
-          dispositionNotes: [e.telefono ? `Tel: ${e.telefono}` : null, e.descripcion].filter(Boolean).join(" · ") || null,
+          dispositionNotes: e.descripcion ? quitarDatosDeContacto(e.descripcion, e) : null,
           createdByUserId: actor.actorId,
           ...(muniId ? { municipalityId: muniId } : {}),
           clientRequestId: sesion.clientRequestId
         })
         .onConflictDoNothing();
-      return `✅ Guardé a *${nombre}* como *prospecto* en tu Agenda (tu perfil brigadista registra prospectos listos para convertir).\nVer en: ${urlBaseDeLaApp()}/equipo`;
+      return `✅ Guardé a *${nombre}* como *prospecto* en tu Agenda (tu perfil brigadista registra prospectos listos para convertir).\nSu teléfono y domicilio no se guardan en el prospecto: tu líder los anota al registrarlo como ciudadano.\nVer en: ${urlBaseDeLaApp()}/equipo`;
     }
 
     const r = await registrarCiudadano(actor, {
@@ -283,20 +336,15 @@ async function ejecutarBorradorConfirmado(
 
     const extras: string[] = [];
     if (e.articuloApoyo) {
-      await db
-        .insert(schema.contactUtilities)
-        .values({
-          contactId: r.contactId,
-          itemName: e.articuloApoyo,
-          quantity: e.cantidadApoyo ?? 1,
-          folio: e.folioApoyo ?? null,
-          deliveryStatus: "pendiente",
-          source: "manual",
-          createdByUserId: actor.actorId,
-          clientRequestId: sesion.clientRequestId
-        })
-        .onConflictDoNothing();
-      extras.push(`apoyo *${e.articuloApoyo}*`);
+      // Por el servicio de utilidades: mismo permiso, validaciones y auditoría que la ficha.
+      const u = await registrarUtilidadDeContacto(actor, r.contactId, {
+        itemName: e.articuloApoyo,
+        quantity: e.cantidadApoyo ?? 1,
+        folio: e.folioApoyo ?? null,
+        deliveryStatus: "pendiente",
+        clientRequestId: sesion.clientRequestId
+      });
+      if (u.ok) extras.push(`apoyo *${e.articuloApoyo}*`);
     }
 
     const extraTxt = extras.length > 0 ? ` y su ${extras.join(" y ")}` : "";
@@ -305,30 +353,47 @@ async function ejecutarBorradorConfirmado(
 
   if (sesion.flowType === "registrar_incidencia" && actor && alcance) {
     const e = (draft.entidades ?? {}) as EntidadesExtraidas;
-    const lat = typeof draft.latitude === "number" ? draft.latitude : 20.6244;
-    const lng = typeof draft.longitude === "number" ? draft.longitude : -103.2342;
+    // Sin ubicación no se inventa una: antes caía en el centro de Tonalá. El paso «pedir_ubicacion» la pide
+    // antes de confirmar; esto es solo la red de seguridad.
+    if (typeof draft.latitude !== "number" || typeof draft.longitude !== "number") {
+      return "Me faltó la *ubicación* de la incidencia. Mándame tu ubicación (📎 → Ubicación) junto con el reporte y lo registro.";
+    }
+    const lat = draft.latitude;
+    const lng = draft.longitude;
     const foto = typeof draft.mediaFileName === "string" ? [`/api/uploads/${draft.mediaFileName}`] : null;
     const coordina = alcance.isAdmin || alcance.isLeader;
     const estadoInicial = coordina ? "active" : "pendiente";
     const categoria = e.categoriaIncidencia || "incidencia";
-    const municipioNombre = e.municipio || (await municipioDelUsuario(actor.actorId)) || null;
-
+    // La sección manda sobre el municipio escrito, como en POST /api/map/reports: un municipio distinto al
+    // de su sección la dejaba contada en otro municipio, a la vista de otra administración.
     let sectionId: string | null = typeof draft.sectionId === "string" ? draft.sectionId : null;
+    let municipioDeLaSeccion: string | null = null;
+    if (sectionId) {
+      const [s] = await db
+        .select({ municipality: schema.electoralSections.municipality })
+        .from(schema.electoralSections)
+        .where(eq(schema.electoralSections.id, sectionId))
+        .limit(1);
+      if (s) municipioDeLaSeccion = s.municipality;
+      else sectionId = null;
+    }
     if (!sectionId && e.seccion) {
       const [s] = await db
-        .select({ id: schema.electoralSections.id })
+        .select({ id: schema.electoralSections.id, municipality: schema.electoralSections.municipality })
         .from(schema.electoralSections)
         .where(eq(schema.electoralSections.sectionNum, e.seccion))
         .limit(1);
       sectionId = s?.id ?? null;
+      municipioDeLaSeccion = s?.municipality ?? null;
     }
-
+    const municipioNombre = municipioDeLaSeccion ?? resolverMunicipio(e.municipio) ?? null;
+    // Sin municipio conocido no se manda la llave: el disparador de la 0022 pone la de quien la levanta.
     const muniId = municipioNombre
       ? (await db.select({ id: schema.municipalities.id }).from(schema.municipalities).where(eq(schema.municipalities.name, municipioNombre)).limit(1))[0]?.id
-      : alcance.userMunicipalityId;
+      : undefined;
 
-    const titulo = (e.titulo || e.descripcion || `Incidencia (${categoria})`).slice(0, 150);
-    const descripcion = e.descripcion || titulo;
+    const titulo = quitarDatosDeContacto(e.titulo || e.descripcion || `Incidencia (${categoria})`, e).slice(0, 150);
+    const descripcion = e.descripcion ? quitarDatosDeContacto(e.descripcion, e) : titulo;
 
     const [creada] = await db
       .insert(schema.eventReports)
@@ -368,10 +433,9 @@ async function ejecutarBorradorConfirmado(
 
   if (sesion.flowType === "registrar_peticion" && actor && alcance) {
     const e = (draft.entidades ?? {}) as EntidadesExtraidas;
-    const municipioNombre = e.municipio || (await municipioDelUsuario(actor.actorId)) || null;
-    const muniId = municipioNombre
-      ? (await db.select({ id: schema.municipalities.id }).from(schema.municipalities).where(eq(schema.municipalities.name, municipioNombre)).limit(1))[0]?.id
-      : alcance.userMunicipalityId;
+    // La llave de municipio es la de quien la anota (la pone el disparador de la 0022), como en la
+    // pantalla: tomarla del municipio que menciona el mensaje la dejaba a la vista de otra administración.
+    const municipioNombre = resolverMunicipio(e.municipio) ?? null;
 
     let contactId: string | null = null;
     if (e.telefono) {
@@ -379,7 +443,10 @@ async function ejecutarBorradorConfirmado(
       if (encontrado && (await veCiudadano(alcance, encontrado))) contactId = encontrado;
     }
 
-    const titulo = (e.titulo || e.descripcion || "Petición registrada por WhatsApp").slice(0, 150);
+    // El texto de una petición no va cifrado y se ve en la lista aunque no se vea al vecino: sin teléfono,
+    // correo ni domicilio (el vecino queda ligado por contactId).
+    const titulo = quitarDatosDeContacto(e.titulo || e.descripcion || "Petición registrada por WhatsApp", e).slice(0, 150);
+    const descripcionPeticion = e.descripcion ? quitarDatosDeContacto(e.descripcion, e) : titulo;
     const foto = typeof draft.mediaFileName === "string" ? [`/api/uploads/${draft.mediaFileName}`] : null;
     const [creada] = await db
       .insert(schema.socialListening)
@@ -387,14 +454,13 @@ async function ejecutarBorradorConfirmado(
         contactId,
         categories: [e.categoriaEscucha || "problematica"],
         title: titulo,
-        description: e.descripcion || titulo,
+        description: descripcionPeticion,
         photoUrls: foto,
         latitude: typeof draft.latitude === "number" ? draft.latitude : null,
         longitude: typeof draft.longitude === "number" ? draft.longitude : null,
-        locationText: [e.domicilio, e.colonia, municipioNombre].filter(Boolean).join(", ") || null,
+        locationText: [e.colonia, municipioNombre].filter(Boolean).join(", ") || null,
         status: "pendiente",
         createdByUserId: actor.actorId,
-        ...(muniId ? { municipalityId: muniId } : {}),
         clientRequestId: sesion.clientRequestId
       })
       .onConflictDoNothing()
@@ -405,24 +471,22 @@ async function ejecutarBorradorConfirmado(
 
   if (sesion.flowType === "registrar_utilidad" && actor && alcance) {
     const e = (draft.entidades ?? {}) as EntidadesExtraidas;
+    if (!requirePermission(actor, Permission.ContactsCreate, permissionChecker).ok) {
+      return "Solo consulta: tu rol no registra utilidades o apoyos. Si hace falta, avisa a quien lidera tu brigada.";
+    }
     if (!e.articuloApoyo) return "Falta indicar qué apoyo o utilidad registrar (por ejemplo: Tinaco, Calentador, Despensa).";
     const encontrado = e.telefono ? await ciudadanoConElTelefono(e.telefono) : null;
     if (!encontrado || !(await veCiudadano(alcance, encontrado))) {
       return "No encontré un ciudadano visible con ese teléfono para ligarle el apoyo. Regístralo primero con `/alta`.";
     }
-    await db
-      .insert(schema.contactUtilities)
-      .values({
-        contactId: encontrado,
-        itemName: e.articuloApoyo,
-        quantity: e.cantidadApoyo ?? 1,
-        folio: e.folioApoyo ?? null,
-        deliveryStatus: "pendiente",
-        source: "manual",
-        createdByUserId: actor.actorId,
-        clientRequestId: sesion.clientRequestId
-      })
-      .onConflictDoNothing();
+    const u = await registrarUtilidadDeContacto(actor, encontrado, {
+      itemName: e.articuloApoyo,
+      quantity: e.cantidadApoyo ?? 1,
+      folio: e.folioApoyo ?? null,
+      deliveryStatus: "pendiente",
+      clientRequestId: sesion.clientRequestId
+    });
+    if (!u.ok) return u.status === 403 ? `Solo consulta: ${u.message}` : `No pude registrar el apoyo: ${u.message}`;
     return `✅ Registré *${e.articuloApoyo}* en la ficha del ciudadano.\nVer: ${urlBaseDeLaApp()}/crm/contacts/${encontrado}`;
   }
 
@@ -661,6 +725,17 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
     })
     .returning({ id: msgs.id });
 
+  if (entrada.modoSimulacion && entrada.simuladoPor) {
+    await db.insert(schema.auditLogs).values({
+      actorUserId: entrada.simuladoPor,
+      action: "whatsapp.simulation",
+      entityType: "inbox_conversation",
+      entityId: conv.id,
+      afterData: { telefono: `•••• ${tel10.slice(-4)}` },
+      correlationId: crypto.randomUUID()
+    });
+  }
+
   const responder = async (respuesta: string, intencion: string | null, fuente: "reglas" | "gemini" | null = "reglas", ignorarOptOut = false): Promise<ResultadoMensajeEntrante> => {
     await guardarYEnviarRespuesta({
       conversationId: conv.id,
@@ -677,8 +752,10 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
 
   // 4. Comandos críticos de Nivel 1 (siempre se atienden incluso si la IA está pausada)
 
-  // 4a. Baja inmediata (BAJA / STOP)
-  if (textoOriginal && esComandoBaja(textoOriginal)) {
+  // 4a. Baja inmediata (BAJA / STOP / CANCELAR / «no más mensajes»). También cuando la IA entiende que
+  // la persona pide la baja con otras palabras (más abajo). Se cancela además lo que ya estaba en la
+  // cola: quien pidió que no, no recibe ni la campaña que salía en una hora.
+  const darDeBaja = async (fuente: "reglas" | "gemini") => {
     await limpiarSesion(conv.id);
     if (ciudadano) {
       await db
@@ -694,12 +771,30 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
         correlationId: crypto.randomUUID()
       });
     }
-    return responder("Listo ✅. Ya no recibirás avisos ni mensajes automáticos de Jalisco OS.", "baja", "reglas", true);
+    await cancelarPendientesPorBaja({ contactId: ciudadano?.id ?? null, huellasTelefono: huellasVariantes });
+    return responder("Listo ✅. Ya no recibirás avisos ni mensajes automáticos de Jalisco OS.", "baja", fuente, true);
+  };
+  if (textoOriginal && esComandoBaja(textoOriginal)) {
+    // «Cancelar» con un borrador abierto (un alta o un reporte por confirmar) cancela el borrador, no
+    // da de baja a la persona.
+    if (/^cancelar[.!]*$/i.test(textoOriginal.trim())) {
+      const [abierta] = await db
+        .select({ expiresAt: sessions.expiresAt })
+        .from(sessions)
+        .where(eq(sessions.conversationId, conv.id))
+        .limit(1);
+      if (abierta && abierta.expiresAt.getTime() >= Date.now()) {
+        await limpiarSesion(conv.id);
+        return responder("Cancelado 👍. No se guardó nada. (Si lo que quieres es dejar de recibir mensajes, escribe *BAJA*.)", "otro");
+      }
+    }
+    return darDeBaja("reglas");
   }
 
   // 4b. Vinculación de cuenta de equipo (`VINCULAR 123456`)
   const codigoVinc = textoOriginal ? extraerCodigoVinculacion(textoOriginal) : null;
   if (codigoVinc) {
+    if (entrada.simuladoPor) return responder("En el simulador no se vinculan cuentas: manda VINCULAR desde tu propio WhatsApp.", "ayuda");
     const res = await consumirCodigoVinculacion(codigoVinc, tel10);
     if (!res.ok) return responder(`❌ ${res.motivo}`, "ayuda");
     await db.update(convs).set({ userProfileId: res.userId }).where(eq(convs.id, conv.id));
@@ -727,20 +822,34 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
           id: schema.userProfiles.id,
           displayName: schema.userProfiles.displayName,
           phone: schema.userProfiles.phone,
-          invitedBy: schema.userProfiles.invitedByUserId,
-          municipalityId: schema.userProfiles.municipalityId
+          municipalityId: schema.userProfiles.municipalityId,
+          roleKey: schema.roles.key
         })
         .from(schema.userProfiles)
+        .innerJoin(schema.roles, eq(schema.roles.id, schema.userProfiles.roleId))
         .where(eq(schema.userProfiles.status, "pending"));
 
       const objetivo = candidatas.find((c) => c.id.toLowerCase().startsWith(accionSol.prefijoId));
-      if (!objetivo) return responder("No encontré una solicitud pendiente con ese código.", "otro");
-
+      const equiposDelObjetivo = objetivo
+        ? await db
+            .select({ id: schema.teams.id, leaderId: schema.teams.leaderId })
+            .from(schema.teamMembers)
+            .innerJoin(schema.teams, eq(schema.teams.id, schema.teamMembers.teamId))
+            .where(eq(schema.teamMembers.userId, objetivo.id))
+        : [];
+      // La misma regla que la web (admin-equipos/actions.ts): el maestro; la administración, sobre la
+      // gente de su municipio o de un equipo que gobierna; el líder, sobre su propio equipo. Quien solo
+      // compartió su QR (brigadista o capturista) no decide. Una cuenta de administración pendiente,
+      // solo el maestro. Lo que no se puede decidir responde igual que lo que no existe.
       const puedeDecidir =
-        alcance.isMaster ||
-        (alcance.isAdmin && alcance.adminMunicipalityId === objetivo.municipalityId) ||
-        objetivo.invitedBy === alcance.userId;
-      if (!puedeDecidir) return responder("Esa solicitud no está bajo tu mando.", "otro");
+        objetivo !== undefined &&
+        (alcance.isMaster ||
+          (objetivo.roleKey !== "admin" &&
+            ((alcance.isAdmin &&
+              ((alcance.adminMunicipalityId !== null && alcance.adminMunicipalityId === objetivo.municipalityId) ||
+                equiposDelObjetivo.some((t) => puedeEditarEquipo(alcance, t.id)))) ||
+              equiposDelObjetivo.some((t) => t.leaderId === alcance.userId))));
+      if (!objetivo || !puedeDecidir) return responder("No encontré una solicitud pendiente con ese código bajo tu mando.", "otro");
 
       if (accionSol.accion === "aprobar") {
         const ok = await aceptarSolicitud(objetivo.id, actor);
@@ -818,6 +927,25 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
   if (sesionActiva) {
     if (sesionActiva.expiresAt.getTime() < Date.now()) {
       await limpiarSesion(conv.id);
+    } else if (sesionActiva.flowType === "registrar_incidencia" && sesionActiva.step === "pedir_ubicacion") {
+      if (extraerRespuestaConfirmacion(textoOriginal) === "no") {
+        await limpiarSesion(conv.id);
+        return responder("Cancelado 👍. No se guardó nada.", "registrar_incidencia");
+      }
+      if (typeof entrada.latitude !== "number" || typeof entrada.longitude !== "number") {
+        return responder("Sigo esperando la *ubicación* de la incidencia (📎 → Ubicación). Escribe *NO* para cancelar.", "registrar_incidencia");
+      }
+      const borrador = JSON.parse(sesionActiva.draftEncrypted) as { entidades?: EntidadesExtraidas; mediaFileName?: string };
+      const seccion = await resolverSeccionPorGps(entrada.latitude, entrada.longitude);
+      const ent: EntidadesExtraidas = { ...(borrador.entidades ?? {}), ...(seccion ? { seccion: seccion.sectionNum, municipio: seccion.municipality ?? undefined } : {}) };
+      await guardarSesion(conv.id, sesionActiva.actorUserId, "registrar_incidencia", "confirmar", {
+        ...borrador,
+        entidades: ent,
+        latitude: entrada.latitude,
+        longitude: entrada.longitude,
+        sectionId: seccion?.sectionId ?? null
+      });
+      return responder(textoConfirmarIncidencia(ent, ent.descripcion ?? "", Boolean(borrador.mediaFileName)), "registrar_incidencia");
     } else if (sesionActiva.step === "confirmar") {
       const conf = extraerRespuestaConfirmacion(textoOriginal);
       if (conf === "si") {
@@ -929,6 +1057,9 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
     mediaBase64: entrada.mediaBase64,
     mediaMimeType: entrada.mediaMimeType
   });
+  // La IA entendió que pide la baja con otras palabras («ya no me manden nada»): se registra igual que
+  // el comando. Antes solo se le contestaba y se le seguía escribiendo.
+  if (interpretacion.intencion === "baja") return darDeBaja(interpretacion.fuente);
 
   // Resolver sección electoral si adjuntó pin GPS
   let seccionGps: { sectionId: string; sectionNum: number; municipality: string | null } | null = null;
@@ -1038,28 +1169,22 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
 
     if (interpretacion.intencion === "registrar_incidencia") {
       const e = interpretacion.entidades;
-      await guardarSesion(conv.id, actor.actorId, "registrar_incidencia", "confirmar", {
+      const tieneUbicacion = typeof entrada.latitude === "number" && typeof entrada.longitude === "number";
+      await guardarSesion(conv.id, actor.actorId, "registrar_incidencia", tieneUbicacion ? "confirmar" : "pedir_ubicacion", {
         entidades: { ...e, descripcion: e.descripcion || interpretacion.transcripcion || textoOriginal },
         latitude: entrada.latitude,
         longitude: entrada.longitude,
         sectionId: seccionGps?.sectionId ?? null,
         mediaFileName: entrada.mediaFileName
       });
-      return responder(
-        [
-          "🚧 *Confirma la incidencia:*",
-          `• Tipo: *${e.categoriaIncidencia || "incidencia"}*`,
-          `• Detalle: ${e.descripcion || interpretacion.transcripcion || textoOriginal}`,
-          e.municipio ? `• Municipio: ${e.municipio}${e.seccion ? ` (Sección ${e.seccion})` : ""}` : null,
-          entrada.mediaFileName ? "• Foto adjunta: sí ✅" : null,
-          "",
-          "Responde *SI* para registrar o *NO* para cancelar."
-        ]
-          .filter((x): x is string => Boolean(x))
-          .join("\n"),
-        "registrar_incidencia",
-        interpretacion.fuente
-      );
+      if (!tieneUbicacion) {
+        return responder(
+          "📍 Para ponerla en el mapa necesito la *ubicación*. Mándamela ahora (📎 → Ubicación) y te pido confirmar. Escribe *NO* para cancelar.",
+          "registrar_incidencia",
+          interpretacion.fuente
+        );
+      }
+      return responder(textoConfirmarIncidencia(e, e.descripcion || interpretacion.transcripcion || textoOriginal, Boolean(entrada.mediaFileName)), "registrar_incidencia", interpretacion.fuente);
     }
 
     if (interpretacion.intencion === "registrar_peticion") {
@@ -1137,6 +1262,25 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
   }
 
   // --- Carril Ciudadano ---
+  // Una emergencia o «quiero hablar con alguien» va primero: «emergencia, hay un incendio» también se
+  // entiende como reporte de incidencia, y antes se quedaba con la respuesta genérica sin avisar a nadie.
+  if (interpretacion.intencion === "hablar_con_humano" || interpretacion.urgencia === "emergencia") {
+    const emergencia = interpretacion.urgencia === "emergencia";
+    // Solo se dice «ya avisamos» si de verdad salió un aviso a alguien que puede atenderlo. Desde el
+    // simulador no se avisa a nadie: una emergencia de prueba no despierta a la administración.
+    const avisados = entrada.modoSimulacion
+      ? 0
+      : await encolarAvisoMensajeCiudadano({ conversationId: conv.id, municipalityId: conv.municipalityId ?? null, emergencia });
+    const base = avisados > 0
+      ? "Entendido 🙌. Ya avisamos al equipo para que alguien te responda por aquí lo antes posible."
+      : "Entendido 🙌. Guardamos tu mensaje; alguien del equipo lo revisará y te responderá por aquí.";
+    return responder(
+      emergencia ? `${base}\n\n🚨 Si tu vida o la de alguien está en riesgo, llama al *911*.` : base,
+      "hablar_con_humano",
+      interpretacion.fuente
+    );
+  }
+
   if (interpretacion.intencion === "auto_registro") {
     await guardarSesion(conv.id, null, "auto_registro", "pedir_datos", {});
     return responder(
@@ -1154,8 +1298,10 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
         interpretacion.fuente
       );
     }
+    // Del vecino que no es del equipo no se crea una incidencia: el mensaje queda en la bandeja de
+    // WhatsApp. No se le promete que «un coordinador ya lo tiene».
     return responder(
-      "✅ ¡Recibimos tu reporte! Un coordinador de tu zona ya lo tiene en la bandeja para darle seguimiento. Si quieres agregar tu colonia o una foto, mándala por aquí.",
+      "✅ Guardamos tu reporte en nuestra bandeja de WhatsApp; el equipo lo revisa y te escribe por aquí si necesita algo más. Si puedes, mándanos tu *colonia* o una *foto*.",
       "registrar_incidencia",
       interpretacion.fuente
     );
@@ -1170,19 +1316,13 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
       );
     }
     return responder(
-      "✅ ¡Recibimos tu petición! Un coordinador de tu zona ya la tiene en la bandeja para darle seguimiento.",
+      "✅ Guardamos tu petición en nuestra bandeja de WhatsApp; el equipo la revisa y te escribe por aquí si necesita algo más.",
       "registrar_peticion",
       interpretacion.fuente
     );
   }
 
-  if (interpretacion.intencion === "hablar_con_humano" || interpretacion.urgencia === "emergencia") {
-    return responder(
-      "Entendido 🙌. Ya turnamos tu mensaje a una persona del equipo para que te atienda por aquí lo antes posible.",
-      "hablar_con_humano",
-      interpretacion.fuente
-    );
-  }
+
 
   return responder(
     interpretacion.respuestaSugerida || textoBienvenidaCiudadano(),

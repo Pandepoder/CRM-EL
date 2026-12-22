@@ -11,6 +11,7 @@ import { crearUnaSolaVez } from "@/lib/idempotencia";
 import { esUuid } from "@/lib/ids";
 import { buscarMunicipio } from "@/lib/municipios-jalisco";
 import { resolveUserNetworkScope, type UserNetworkScope } from "@/lib/network-hierarchy";
+import { checkRateLimit } from "@/lib/rate-limit";
 import { recordatoriosDe } from "@/lib/recordatorios";
 import {
   esCumpleanosHoy,
@@ -19,6 +20,7 @@ import {
   normalizarPreferenciasAlerta,
   REGLAS_POR_OMISION,
   renderizarPlantilla,
+  siguienteMomentoPermitido,
   telefonoNacional10,
   type PreferenciasAlertas,
   type ProveedorWhatsapp
@@ -142,6 +144,9 @@ export type ResumenCuentaWhatsapp = {
   lastHeartbeatAt: string | null;
   workerActivo: boolean;
   geminiActivo: boolean;
+  /** Cuentas activas del sistema y cuántas ya ligaron su WhatsApp (solo lo ve el maestro: es de todo el estado). */
+  equipoTotal: number;
+  equipoVinculado: number;
 };
 
 function enmascararTelefono(tel: string | null | undefined): string | null {
@@ -152,7 +157,7 @@ function enmascararTelefono(tel: string | null | undefined): string | null {
 }
 
 export async function obtenerResumenCuentaWhatsapp(alcance: UserNetworkScope): Promise<ResumenCuentaWhatsapp | null> {
-  if (!alcance.isAdmin) return null;
+  if (!alcance.isMaster) return null;
   const cuenta = await asegurarCuentaPrincipalWhatsapp();
   const db = getDatabaseClient();
   const inicioDia = new Date();
@@ -160,10 +165,19 @@ export async function obtenerResumenCuentaWhatsapp(alcance: UserNetworkScope): P
 
   const { rows } = await db.execute<{ enviados: number; en_cola: number; fallidos: number }>(sql`
     SELECT
-      count(*) FILTER (WHERE status = 'sent' AND sent_at >= now() - interval '24 hours')::int AS enviados,
+      -- Lo mismo que cuenta el tope del worker: solo lo automático (prioridad 3 a 5), no las respuestas.
+      count(*) FILTER (WHERE status = 'sent' AND priority >= 3 AND sent_at >= now() - interval '24 hours')::int AS enviados,
       count(*) FILTER (WHERE status IN ('pending', 'processing'))::int AS en_cola,
       count(*) FILTER (WHERE status IN ('failed', 'dead_letter') AND created_at >= now() - interval '24 hours')::int AS fallidos
     FROM whatsapp_outbound_queue
+  `);
+
+  const { rows: equipo } = await db.execute<{ total: number; vinculados: number }>(sql`
+    SELECT
+      count(*)::int AS total,
+      count(*) FILTER (WHERE whatsapp_verified_phone_hash IS NOT NULL)::int AS vinculados
+    FROM user_profiles
+    WHERE status = 'active'
   `);
 
   const haceDosMin = Date.now() - 2 * 60 * 1000;
@@ -185,7 +199,9 @@ export async function obtenerResumenCuentaWhatsapp(alcance: UserNetworkScope): P
     lastError: cuenta.lastError,
     lastHeartbeatAt: cuenta.lastHeartbeatAt ? cuenta.lastHeartbeatAt.toISOString() : null,
     workerActivo,
-    geminiActivo: Boolean(process.env.GEMINI_API_KEY?.trim())
+    geminiActivo: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    equipoTotal: equipo[0]?.total ?? 0,
+    equipoVinculado: equipo[0]?.vinculados ?? 0
   };
 }
 
@@ -194,8 +210,8 @@ export async function ordenarComandoCuentaWhatsapp(
   alcance: UserNetworkScope,
   datos: { command?: "connect" | "disconnect" | "reset_auth" | undefined; dailyLimit?: number | undefined }
 ): Promise<{ ok: true } | FalloWhatsapp> {
-  if (!alcance.isAdmin) {
-    return fallo(403, "forbidden", "Solo administración puede gestionar la conexión de WhatsApp.");
+  if (!alcance.isMaster) {
+    return fallo(403, "forbidden", "Solo el administrador maestro gestiona la conexión de WhatsApp: la línea es una sola para todo el estado.");
   }
   const cuenta = await asegurarCuentaPrincipalWhatsapp();
   const db = getDatabaseClient();
@@ -321,6 +337,9 @@ export async function obtenerEstadoWhatsappDeUsuario(userId: string) {
   };
 }
 
+/** Intentos de `VINCULAR` por número de WhatsApp y por hora. */
+export const INTENTOS_DE_VINCULAR_POR_HORA = 5;
+
 export async function generarCodigoVinculacion(actor: ActorContext): Promise<{
   codigo: string;
   expiraEn: string;
@@ -329,6 +348,12 @@ export async function generarCodigoVinculacion(actor: ActorContext): Promise<{
   const db = getDatabaseClient();
   const codigo = String(crypto.randomInt(100_000, 999_999));
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+  // Un solo código vivo por persona: los anteriores se anulan, para no dejar varios por adivinar.
+  await db
+    .update(schema.whatsappLinkCodes)
+    .set({ usedAt: new Date() })
+    .where(and(eq(schema.whatsappLinkCodes.userId, actor.actorId), isNull(schema.whatsappLinkCodes.usedAt)));
 
   await db.insert(schema.whatsappLinkCodes).values({
     userId: actor.actorId,
@@ -353,6 +378,21 @@ export async function consumirCodigoVinculacion(
   if (!tel || !huella) return { ok: false, motivo: "No pudimos leer tu número de teléfono." };
 
   const db = getDatabaseClient();
+  // Un código de 6 dígitos se adivina probando: cada número tiene 5 intentos por hora. Quien vincula de
+  // verdad lo logra al primero; quien prueba códigos se queda sin intentos y queda en la auditoría.
+  if (!checkRateLimit(`wa-vincular:${huella}`, INTENTOS_DE_VINCULAR_POR_HORA, 60 * 60 * 1000).allowed) {
+    if (checkRateLimit(`wa-vincular-aviso:${huella}`, 1, 60 * 60 * 1000).allowed) {
+      await db.insert(schema.auditLogs).values({
+        actorUserId: null,
+        action: "whatsapp.link_attempt_blocked",
+        entityType: "whatsapp_account",
+        entityId: (await asegurarCuentaPrincipalWhatsapp()).id,
+        afterData: { telefono: `•••• ${tel.slice(-4)}` },
+        correlationId: crypto.randomUUID()
+      });
+    }
+    return { ok: false, motivo: "Demasiados intentos. Espera una hora y genera un código nuevo en Mi perfil → WhatsApp." };
+  }
   const codeHash = hashSecreto(`vincular:${codigo.trim()}`);
 
   const [fila] = await db
@@ -910,11 +950,17 @@ export type FiltrosSegmentoCampana = {
   seccion?: number | undefined;
 };
 
-async function contactosDeSegmento(alcance: UserNetworkScope, filtros: FiltrosSegmentoCampana) {
+async function contactosDeSegmento(
+  alcance: UserNetworkScope,
+  filtros: FiltrosSegmentoCampana,
+  /** Municipio de la campaña: cuando lo tiene, nunca sale de él, aunque la apruebe el maestro. */
+  municipioDeLaCampana?: string | null
+) {
   if (!alcance.isAdmin) return [];
   const db = getDatabaseClient();
   const c = schema.contacts;
   const condiciones: SQL[] = [eq(c.status, "active"), isNotNull(c.phone), isNull(c.whatsappOptOutAt)];
+  if (municipioDeLaCampana) condiciones.push(eq(c.municipalityId, municipioDeLaCampana));
 
   if (!alcance.isMaster) {
     if (!alcance.adminMunicipalityId) return [];
@@ -935,9 +981,8 @@ async function contactosDeSegmento(alcance: UserNetworkScope, filtros: FiltrosSe
     condiciones.push(eq(c.panMilitancy, filtros.militancia));
   }
   if (filtros.seccion && Number.isInteger(filtros.seccion)) {
-    condiciones.push(
-      sql`${c.sectionId} = (SELECT id FROM electoral_sections WHERE section_num = ${filtros.seccion} LIMIT 1)`
-    );
+    // Todas las secciones con ese número (no «la primera que salga»): el municipio ya lo acota arriba.
+    condiciones.push(sql`${c.sectionId} IN (SELECT id FROM electoral_sections WHERE section_num = ${filtros.seccion})`);
   }
 
   const filas = await db
@@ -1058,10 +1103,22 @@ export async function aprobarYEncolarCampana(actor: ActorContext, alcance: UserN
   }
 
   const filtros = (camp.segmentFilters ?? {}) as FiltrosSegmentoCampana;
-  const destinatarios = await contactosDeSegmento(alcance, filtros);
+  const destinatarios = await contactosDeSegmento(alcance, filtros, camp.municipalityId);
   const cuenta = await asegurarCuentaPrincipalWhatsapp();
+  // Un envío masivo nunca sale en horario de silencio: aprobada de noche, sale a las 8.
+  const saleA = siguienteMomentoPermitido(new Date());
 
   let encolados = 0;
+  // Reanudar una campaña pausada: lo que se canceló al pausar vuelve a la cola (la clave de cada
+  // destinatario ya existe, así que encolar de nuevo no hacía nada y la daba por «completada»).
+  if (camp.status === "pausada") {
+    const reanudadas = await db
+      .update(schema.whatsappOutboundQueue)
+      .set({ status: "pending", scheduledFor: saleA, nextAttemptAt: null, lockedAt: null, lockedBy: null })
+      .where(and(eq(schema.whatsappOutboundQueue.campaignId, camp.id), eq(schema.whatsappOutboundQueue.status, "cancelled")))
+      .returning({ id: schema.whatsappOutboundQueue.id });
+    encolados += reanudadas.length;
+  }
   for (const d of destinatarios) {
     const primerNombre = (d.firstName && !esValorCifrado(d.firstName) ? d.firstName : d.displayName.split(/\s+/)[0]) || "vecino";
     const colonia = d.colony && !esValorCifrado(d.colony) ? d.colony : "";
@@ -1079,7 +1136,8 @@ export async function aprobarYEncolarCampana(actor: ActorContext, alcance: UserN
       priority: 5,
       accountId: cuenta.id,
       campaignId: camp.id,
-      contactId: d.id
+      contactId: d.id,
+      scheduledFor: saleA
     });
 
     if (encolado) {
@@ -1391,14 +1449,19 @@ export async function encolarAlertaIncidenciaNueva(entrada: {
   return enviados;
 }
 
-export async function encolarAlertaSolicitudBrigada(entrada: {
-  solicitudUserId: string;
-  nombreSolicitante: string;
-  anfitrionUserId: string;
-  equipoNombre?: string | null | undefined;
-}) {
+/**
+ * Un vecino que no es del equipo pide hablar con alguien o reporta una emergencia por WhatsApp. Se
+ * avisa a quien puede atender esa conversación: el maestro y, si se sabe su municipio, la
+ * administración de ese municipio. El aviso no lleva lo que escribió el vecino, solo el enlace a la
+ * conversación. Devuelve cuántos avisos quedaron en la cola (0 si nadie tiene su WhatsApp ligado).
+ */
+export async function encolarAvisoMensajeCiudadano(entrada: {
+  conversationId: string;
+  municipalityId: string | null;
+  emergencia: boolean;
+}): Promise<number> {
   const db = getDatabaseClient();
-  const [anfitrion] = await db
+  const quienes = await db
     .select({
       id: schema.userProfiles.id,
       phone: schema.userProfiles.phone,
@@ -1406,12 +1469,83 @@ export async function encolarAlertaSolicitudBrigada(entrada: {
       prefs: schema.userProfiles.whatsappAlertPrefs
     })
     .from(schema.userProfiles)
-    .where(and(eq(schema.userProfiles.id, entrada.anfitrionUserId), eq(schema.userProfiles.status, "active")))
-    .limit(1);
+    .innerJoin(schema.roles, eq(schema.roles.id, schema.userProfiles.roleId))
+    .where(
+      and(
+        eq(schema.userProfiles.status, "active"),
+        or(
+          eq(schema.userProfiles.isMasterAdmin, true),
+          entrada.municipalityId
+            ? and(eq(schema.roles.key, "admin"), eq(schema.userProfiles.municipalityId, entrada.municipalityId))
+            : sql`false`
+        )
+      )
+    );
 
-  if (!anfitrion || !anfitrion.verified || !anfitrion.phone || esValorCifrado(anfitrion.phone)) return 0;
-  const prefs = normalizarPreferenciasAlerta(anfitrion.prefs);
-  if (!prefs.solicitudesBrigada) return 0;
+  const texto = [
+    entrada.emergencia ? "🚨 *Un vecino reporta una EMERGENCIA por WhatsApp.*" : "💬 *Un vecino pide hablar con alguien del equipo por WhatsApp.*",
+    `Ábrelo y respóndele: ${urlBaseDeLaApp()}/whatsapp?conv=${entrada.conversationId}`
+  ].join("\n");
+
+  let encolados = 0;
+  for (const p of quienes) {
+    if (!p.verified || !p.phone || esValorCifrado(p.phone)) continue;
+    const prefs = normalizarPreferenciasAlerta(p.prefs);
+    if (entrada.emergencia ? !prefs.emergencias : !prefs.mensajesUrgentes) continue;
+    const r = await encolarMensajeWhatsapp({
+      telefono: p.phone,
+      mensaje: texto,
+      // Un aviso por conversación y por hora: si el vecino insiste, no se repite a cada mensaje.
+      idempotencyKey: `aviso-ciudadano:${entrada.conversationId}:${entrada.emergencia ? "emergencia" : "humano"}:${p.id}:${new Date().toISOString().slice(0, 13)}`,
+      priority: entrada.emergencia ? 1 : 2,
+      userProfileId: p.id,
+      ...(entrada.emergencia ? {} : { scheduledFor: siguienteMomentoPermitido(new Date(), prefs) })
+    });
+    if (r.encolado) encolados++;
+  }
+  return encolados;
+}
+
+/**
+ * Quien pidió la baja no recibe ni lo que ya estaba en la cola: se cancela todo lo pendiente para su
+ * ficha y para su número (campañas, cumpleaños, avisos). Devuelve cuántos mensajes se cancelaron.
+ */
+export async function cancelarPendientesPorBaja(entrada: { contactId: string | null; huellasTelefono: string[] }): Promise<number> {
+  const q = schema.whatsappOutboundQueue;
+  const destinatario = [
+    entrada.contactId ? eq(q.contactId, entrada.contactId) : undefined,
+    entrada.huellasTelefono.length ? inArray(q.recipientPhoneHash, entrada.huellasTelefono) : undefined
+  ].filter((c): c is SQL => Boolean(c));
+  if (!destinatario.length) return 0;
+  const canceladas = await getDatabaseClient()
+    .update(q)
+    .set({ status: "cancelled", lastError: "El destinatario pidió la baja." })
+    .where(and(eq(q.status, "pending"), or(...destinatario)))
+    .returning({ id: q.id });
+  return canceladas.length;
+}
+
+export async function encolarAlertaSolicitudBrigada(entrada: {
+  solicitudUserId: string;
+  nombreSolicitante: string;
+  anfitrionUserId: string;
+  equipoNombre?: string | null | undefined;
+}) {
+  const db = getDatabaseClient();
+  // El aviso va a quien puede decidir, con la misma regla que la web (admin-equipos): el líder de cada
+  // equipo en que quedó la persona. Quien compartió su QR (anfitrionUserId) solo lo recibe si lidera
+  // ese equipo; un brigadista o capturista no aprueba solicitudes.
+  const lideres = await db
+    .selectDistinct({
+      id: schema.userProfiles.id,
+      phone: schema.userProfiles.phone,
+      verified: schema.userProfiles.whatsappVerifiedPhoneHash,
+      prefs: schema.userProfiles.whatsappAlertPrefs
+    })
+    .from(schema.teamMembers)
+    .innerJoin(schema.teams, eq(schema.teams.id, schema.teamMembers.teamId))
+    .innerJoin(schema.userProfiles, eq(schema.userProfiles.id, schema.teams.leaderId))
+    .where(and(eq(schema.teamMembers.userId, entrada.solicitudUserId), eq(schema.userProfiles.status, "active")));
 
   const codigoCorto = entrada.solicitudUserId.slice(0, 8);
   const texto = [
@@ -1422,14 +1556,20 @@ export async function encolarAlertaSolicitudBrigada(entrada: {
     `También puedes revisarla en ${urlBaseDeLaApp()}/admin-equipos`
   ].join("\n");
 
-  const r = await encolarMensajeWhatsapp({
-    telefono: anfitrion.phone,
-    mensaje: texto,
-    idempotencyKey: `alerta-solicitud:${entrada.solicitudUserId}:user:${anfitrion.id}`,
-    priority: 3,
-    userProfileId: anfitrion.id
-  });
-  return r.encolado ? 1 : 0;
+  let enviados = 0;
+  for (const lider of lideres) {
+    if (!lider.verified || !lider.phone || esValorCifrado(lider.phone)) continue;
+    if (!normalizarPreferenciasAlerta(lider.prefs).solicitudesBrigada) continue;
+    const r = await encolarMensajeWhatsapp({
+      telefono: lider.phone,
+      mensaje: texto,
+      idempotencyKey: `alerta-solicitud:${entrada.solicitudUserId}:user:${lider.id}`,
+      priority: 3,
+      userProfileId: lider.id
+    });
+    if (r.encolado) enviados++;
+  }
+  return enviados;
 }
 
 /**

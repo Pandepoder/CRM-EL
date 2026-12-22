@@ -41,3 +41,8 @@ walkthrough.md
 scripts/geo
 scripts/*.py
 scripts/db/*.py
+
+# Sesión local de WhatsApp, fotos subidas en local y datos/cuentas de prueba: nunca a la imagen.
+.whatsapp-auth
+apps/web/public/uploads
+scripts/local

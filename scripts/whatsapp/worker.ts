@@ -74,13 +74,62 @@ async function tieneSesionGuardada(): Promise<boolean> {
 }
 
 function jidATelefono10(jid: string | null | undefined): string | null {
-  if (!jid) return null;
+  // Un LID («…@lid») es un identificador anónimo de WhatsApp, no un teléfono: sus dígitos no sirven.
+  if (!jid || jid.endsWith("@lid")) return null;
   const sinSufijo = jid.split("@")[0]?.split(":")[0] ?? "";
   const digitos = sinSufijo.replace(/\D/g, "");
   if (digitos.length === 13 && digitos.startsWith("521")) return digitos.slice(3);
   if (digitos.length === 12 && digitos.startsWith("52")) return digitos.slice(2);
   if (digitos.length >= 10 && digitos.length <= 15) return digitos;
   return null;
+}
+
+/**
+ * Por dónde responderle a cada teléfono: el mismo JID por el que escribió (también si es un LID). Así la
+ * respuesta llega al chat correcto aunque WhatsApp ya no muestre su número en `remoteJid`.
+ */
+const jidDeRespuesta = new Map<string, string>();
+
+/**
+ * Baileys 7: muchos chats llegan con `remoteJid` «<lid>@lid» y el teléfono real va en `remoteJidAlt`
+ * (o en el mapa LID→teléfono de la sesión). Tomar los dígitos del LID como teléfono hacía que un miembro
+ * vinculado no se reconociera, que BAJA no encontrara la ficha y que VINCULAR guardara el LID como su
+ * número. Sin teléfono legible no se procesa el mensaje.
+ */
+async function remitenteDelMensaje(m: WAMessage): Promise<{ telefono: string; jid: string } | null> {
+  const remoteJid = m.key.remoteJid;
+  if (!remoteJid) return null;
+  if (remoteJid.endsWith("@lid")) {
+    let alterno: string | null = m.key.remoteJidAlt ?? null;
+    if (!alterno && sock) {
+      alterno = await sock.signalRepository.lidMapping.getPNForLID(remoteJid).catch(() => null);
+    }
+    const telefono = jidATelefono10(alterno);
+    return telefono ? { telefono, jid: remoteJid } : null;
+  }
+  const telefono = jidATelefono10(remoteJid);
+  return telefono ? { telefono, jid: remoteJid } : null;
+}
+
+/** JID para escribirle a un teléfono que no ha escrito antes en esta sesión del worker. */
+async function jidParaEnviar(telefono: string): Promise<string> {
+  const clave = jidATelefono10(telefono);
+  const conocido = clave ? jidDeRespuesta.get(clave) : undefined;
+  if (conocido) return conocido;
+  const digitos = telefono.replace(/\D/g, "");
+  if (sock && digitos.length === 10) {
+    // En México WhatsApp usa hoy «52» + 10 dígitos; el «521» viejo ya no siempre existe.
+    try {
+      const [r] = (await sock.onWhatsApp(`52${digitos}`)) ?? [];
+      if (r?.exists && r.jid) {
+        jidDeRespuesta.set(digitos, r.jid);
+        return r.jid;
+      }
+    } catch (err) {
+      logger.warn({ err }, "[whatsapp-worker] No se pudo consultar el JID; se usa el formato de respaldo");
+    }
+  }
+  return telefonoAJid(telefono);
 }
 
 function telefonoAJid(telefono: string): string {
@@ -170,8 +219,13 @@ async function procesarMensajeBaileys(accountId: string, m: WAMessage) {
   // Ignorar grupos, estados y difusiones: el bot solo atiende chats directos 1-a-1.
   if (!remoteJid || remoteJid.endsWith("@g.us") || remoteJid === "status@broadcast") return;
 
-  const fromPhone = jidATelefono10(remoteJid);
-  if (!fromPhone) return;
+  const remitente = await remitenteDelMensaje(m);
+  if (!remitente) {
+    logger.warn("[whatsapp-worker] Mensaje sin teléfono legible (LID sin número asociado); se omite");
+    return;
+  }
+  const fromPhone = remitente.telefono;
+  jidDeRespuesta.set(fromPhone, remitente.jid);
 
   const msg = m.message;
   const text =
@@ -386,7 +440,7 @@ async function enviarPorProveedor(provider: string, telefono: string, texto: str
 
   // Baileys (QR gratis)
   if (!sock) throw new Error("WhatsApp todavía no está conectado. Escanea el QR en /whatsapp.");
-  const jid = telefonoAJid(telefono);
+  const jid = await jidParaEnviar(telefono);
   const enviado = await sock.sendMessage(jid, { text: texto });
   return enviado?.key.id || `baileys-${crypto.randomUUID()}`;
 }
@@ -394,11 +448,14 @@ async function enviarPorProveedor(provider: string, telefono: string, texto: str
 async function despacharColaSaliente(accountId: string, provider: string, dailyLimit: number) {
   if (provider === "baileys" && !sock) return;
 
-  // Tope diario anti-baneo (emergencias prioridad 1 siempre salen)
+  // Tope diario anti-bloqueo: solo para lo que el sistema manda por su cuenta (prioridad 3 a 5:
+  // avisos, agenda, cumpleaños, campañas). Las respuestas a quien escribe (2) y las emergencias (1)
+  // siempre salen y no gastan el cupo: contestarle a quien te escribe casi no arriesga la línea, y
+  // antes, con el cupo gastado en campañas, el bot dejaba de contestar.
   const { rows: conteoRows } = await db.execute<{ enviados: number }>(sql`
     SELECT count(*)::int AS enviados
     FROM whatsapp_outbound_queue
-    WHERE status = 'sent' AND sent_at >= now() - interval '24 hours'
+    WHERE status = 'sent' AND priority >= 3 AND sent_at >= now() - interval '24 hours'
   `);
   const enviadosHoy = conteoRows[0]?.enviados ?? 0;
 
@@ -417,7 +474,15 @@ async function despacharColaSaliente(accountId: string, provider: string, dailyL
       WHERE status = 'pending'
         AND scheduled_for <= now()
         AND (next_attempt_at IS NULL OR next_attempt_at <= now())
-        AND (${enviadosHoy < dailyLimit} OR priority = 1)
+        AND (${enviadosHoy < dailyLimit} OR priority <= 2)
+        -- Lo masivo (4-5) nunca sale en horario de silencio (21:00 a 08:00 en Jalisco), aunque se haya
+        -- encolado sin hora.
+        AND (priority < 4 OR extract(hour FROM now() AT TIME ZONE 'America/Mexico_City') BETWEEN 8 AND 20)
+        -- Quien pidió la baja no recibe nada automático, aunque ya estuviera en la cola.
+        AND (priority <= 2 OR NOT EXISTS (
+          SELECT 1 FROM contacts c
+          WHERE c.id = whatsapp_outbound_queue.contact_id AND c.whatsapp_opt_out_at IS NOT NULL
+        ))
       ORDER BY priority ASC, scheduled_for ASC
       LIMIT 1
       FOR UPDATE SKIP LOCKED
@@ -506,6 +571,23 @@ async function despacharColaSaliente(accountId: string, provider: string, dailyL
   }
 }
 
+/**
+ * Devuelve a la cola lo que quedó «processing» por un worker que ya no existe (se reinició o se
+ * redesplegó a mitad de un envío): antes ese mensaje se quedaba atorado para siempre y su campaña
+ * en «enviando». Si el envío alcanzó a salir antes del corte, ese vecino lo recibe dos veces: es
+ * preferible a que no lo reciba nunca.
+ */
+async function devolverAtoradosALaCola() {
+  const { rows } = await db.execute<{ id: string }>(sql`
+    UPDATE whatsapp_outbound_queue
+    SET status = 'pending', locked_at = NULL, locked_by = NULL
+    WHERE status = 'processing'
+      AND (locked_by IS DISTINCT FROM ${WORKER_ID} OR locked_at < now() - interval '10 minutes')
+    RETURNING id
+  `);
+  if (rows.length) logger.warn({ cantidad: rows.length }, "[whatsapp-worker] Mensajes atorados devueltos a la cola");
+}
+
 async function revisarComandosYLatido(accountId: string) {
   const [cuenta] = await db.select().from(schema.whatsappAccounts).where(eq(schema.whatsappAccounts.id, accountId)).limit(1);
   if (!cuenta) return null;
@@ -552,6 +634,7 @@ async function revisarComandosYLatido(accountId: string) {
 async function main() {
   console.log(`[whatsapp-worker] Iniciando (${WORKER_ID}) · proveedor=${env.private.WHATSAPP_PROVIDER}`);
   const cuenta = await asegurarCuenta();
+  await devolverAtoradosALaCola();
 
   if (cuenta.provider === "baileys") {
     if (await tieneSesionGuardada()) {
@@ -584,6 +667,7 @@ async function main() {
       }
       if (Date.now() - ultimoScheduler >= 60_000) {
         ultimoScheduler = Date.now();
+        await devolverAtoradosALaCola();
         await ejecutarReglasProgramadasEnWeb();
       }
     } catch (err) {

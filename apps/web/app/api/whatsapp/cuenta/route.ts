@@ -15,8 +15,9 @@ export async function GET() {
   const actor = await actorFromSession();
   if (!actor) return unauthorized();
   const alcance = await resolveUserNetworkScope(actor.actorId);
-  if (!alcance.isAdmin) {
-    return NextResponse.json({ code: "forbidden", message: "Solo administración puede ver la conexión de WhatsApp." }, { status: 403 });
+  // Una sola línea para los 125 municipios: el QR y los envíos de todo el estado, solo el maestro.
+  if (!alcance.isMaster) {
+    return NextResponse.json({ code: "forbidden", message: "Solo el administrador maestro ve la conexión de WhatsApp." }, { status: 403 });
   }
   const resumen = await obtenerResumenCuentaWhatsapp(alcance);
   if (!resumen) return NextResponse.json({ code: "not_found", message: "Cuenta no disponible." }, { status: 404 });

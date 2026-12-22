@@ -25,6 +25,8 @@ import { avisar } from "@/lib/avisos";
 import { MUNICIPIOS_JALISCO } from "@/lib/municipios-jalisco";
 import type { ConversacionListaItem, ResumenCuentaWhatsapp } from "@/lib/whatsapp-servicio";
 
+import { PasosConexion } from "./PasosConexion";
+
 type TabKey = "conversaciones" | "campanas" | "reglas" | "conexion";
 
 type CuentaConQr = ResumenCuentaWhatsapp & { qrDataUrl?: string | null };
@@ -118,13 +120,13 @@ export default function WhatsappClient({
   reglasIniciales: ReglaItem[];
 }) {
   const tabPorDefecto: TabKey =
-    tabInicial === "conexion" && esAdmin
+    tabInicial === "conexion" && esMaestro
       ? "conexion"
       : tabInicial === "campanas" && esAdmin
         ? "campanas"
         : tabInicial === "reglas" && esAdmin
           ? "reglas"
-          : esAdmin && cuentaInicial && cuentaInicial.status !== "connected" && conversacionesIniciales.length === 0
+          : esMaestro && cuentaInicial && cuentaInicial.status !== "connected" && conversacionesIniciales.length === 0
             ? "conexion"
             : "conversaciones";
 
@@ -204,7 +206,7 @@ export default function WhatsappClient({
   }, []);
 
   const cargarCuenta = useCallback(async () => {
-    if (!esAdmin) return;
+    if (!esMaestro) return;
     try {
       const r = await fetch("/api/whatsapp/cuenta");
       if (!r.ok) return;
@@ -213,7 +215,7 @@ export default function WhatsappClient({
     } catch {
       /* sin señal */
     }
-  }, [esAdmin]);
+  }, [esMaestro]);
 
   const cargarCampanas = useCallback(async () => {
     if (!esAdmin) return;
@@ -239,13 +241,13 @@ export default function WhatsappClient({
 
   // Refresco automático del QR / estado cada 4 s mientras está en la pestaña de conexión
   useEffect(() => {
-    if (!esAdmin || tab !== "conexion") return;
+    if (!esMaestro || tab !== "conexion") return;
     void cargarCuenta();
     const timer = window.setInterval(() => {
       void cargarCuenta();
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [esAdmin, tab, cargarCuenta]);
+  }, [esMaestro, tab, cargarCuenta]);
 
   // Refresco suave de conversaciones cada 8 s en la bandeja
   useEffect(() => {
@@ -451,13 +453,15 @@ export default function WhatsappClient({
     }
   }
 
-  const todasLasPestanas: ReadonlyArray<{ id: TabKey; label: string; soloAdmin?: boolean }> = [
+  // La línea es una sola para todo el estado: su conexión (QR, reiniciar, límite diario) y el simulador
+  // son solo del maestro. Campañas y reglas, de toda administración, cada quien en su municipio.
+  const todasLasPestanas: ReadonlyArray<{ id: TabKey; label: string; soloAdmin?: boolean; soloMaestro?: boolean }> = [
     { id: "conversaciones", label: "Conversaciones" },
     { id: "campanas", label: "Conmemorativos y campañas", soloAdmin: true },
     { id: "reglas", label: "Cumpleaños y alertas", soloAdmin: true },
-    { id: "conexion", label: "Conexión QR y pruebas", soloAdmin: true }
+    { id: "conexion", label: "Conexión QR y pruebas", soloMaestro: true }
   ];
-  const pestanas = todasLasPestanas.filter((t) => !t.soloAdmin || esAdmin);
+  const pestanas = todasLasPestanas.filter((t) => (!t.soloAdmin || esAdmin) && (!t.soloMaestro || esMaestro));
 
   return (
     <div className="max-w-6xl mx-auto p-4 md:p-6 space-y-5">
@@ -1103,32 +1107,11 @@ export default function WhatsappClient({
                   </h2>
                 </div>
                 <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 uppercase">
-                  {cuenta?.provider === "meta" ? "Meta oficial" : cuenta?.provider === "mock" ? "Pruebas" : "Baileys · Temporal"}
+                  {cuenta?.provider === "meta" ? "Meta oficial" : cuenta?.provider === "mock" ? "Pruebas" : "Por QR · temporal"}
                 </span>
               </div>
 
-              {(cuenta?.provider ?? "baileys") === "baileys" && (
-                <div className="p-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-xs text-sky-950 space-y-1">
-                  <p className="font-extrabold">Modo temporal por QR (hasta nuevo aviso)</p>
-                  <p className="leading-relaxed">
-                    Esta conexión gratuita funciona para operar de inmediato con un <strong>número dedicado de campaña</strong> (no personal)
-                    y tope diario moderado. Cuando decidan pasar a <strong>Meta WhatsApp Cloud API</strong>, solo se cambia{" "}
-                    <code className="font-mono bg-sky-100 px-1 rounded">WHATSAPP_PROVIDER=meta</code> y sus 4 credenciales en{" "}
-                    <code className="font-mono bg-sky-100 px-1 rounded">.env</code> sin perder historial ni reglas.
-                  </p>
-                </div>
-              )}
-
-              {!cuenta?.workerActivo && (
-                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
-                  <p className="font-extrabold">El proceso de WhatsApp no está corriendo todavía.</p>
-                  <p>
-                    En local arráncalo con <code className="font-mono bg-amber-100 px-1 rounded">pnpm whatsapp:worker</code>; en el servidor
-                    corre solo con <code className="font-mono bg-amber-100 px-1 rounded">docker compose up -d --build</code>.
-                  </p>
-                </div>
-              )}
-
+              <PasosConexion cuenta={cuenta} hayQr={Boolean(cuenta?.qrDataUrl)} />
               {cuenta?.lastError && (
                 <p className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800">{cuenta.lastError}</p>
               )}
@@ -1161,7 +1144,7 @@ export default function WhatsappClient({
               ) : (
                 <div className="p-5 rounded-2xl bg-slate-50 border border-dashed border-gray-300 text-center space-y-2">
                   <p className="text-sm font-bold text-gray-700">Sin sesión vinculada</p>
-                  <p className="text-xs text-gray-500">Pulsa «Conectar / Generar QR» para mostrar el código de vinculación.</p>
+                  <p className="text-xs text-gray-500">Pulsa «Conectar WhatsApp» para mostrar el código que se escanea con el celular.</p>
                 </div>
               )}
 
@@ -1173,7 +1156,7 @@ export default function WhatsappClient({
                     onClick={() => void handleComandoCuenta("connect")}
                     className="flex-1 min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
                   >
-                    Conectar / Generar QR
+                    Conectar WhatsApp
                   </button>
                   <button
                     type="button"

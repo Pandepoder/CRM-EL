@@ -18,6 +18,8 @@
  * el respaldo silencioso era el defecto, no la variable concreta.
  */
 
+import { motivoSiValorDeEjemplo } from "../../packages/config/index.js";
+
 export type MasterAdminCredentials = {
   readonly email: string;
   readonly password: string;
@@ -40,6 +42,10 @@ export function resolveMasterAdminCredentials(): MasterAdminCredentials {
         "eso le ponía al administrador real una contraseña de demostración."
     );
   }
+
+  // «REEMPLAZA_CON_UNA_CONTRASENA_SEGURA» de las plantillas no es una contraseña.
+  const deEjemplo = motivoSiValorDeEjemplo("ADMIN_PASSWORD", password);
+  if (deEjemplo) throw new Error(deEjemplo);
 
   // La semilla ya no usa una contraseña compartida, pero SEED_USER_PASSWORD sigue
   // existiendo para fijarla cuando hace falta repetibilidad. Si alguien la reutiliza como
