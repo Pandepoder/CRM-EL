@@ -144,6 +144,9 @@ export type ResumenCuentaWhatsapp = {
   lastHeartbeatAt: string | null;
   workerActivo: boolean;
   geminiActivo: boolean;
+  /** Cuentas activas del sistema y cuántas ya ligaron su WhatsApp (solo lo ve el maestro: es de todo el estado). */
+  equipoTotal: number;
+  equipoVinculado: number;
 };
 
 function enmascararTelefono(tel: string | null | undefined): string | null {
@@ -162,10 +165,19 @@ export async function obtenerResumenCuentaWhatsapp(alcance: UserNetworkScope): P
 
   const { rows } = await db.execute<{ enviados: number; en_cola: number; fallidos: number }>(sql`
     SELECT
-      count(*) FILTER (WHERE status = 'sent' AND sent_at >= now() - interval '24 hours')::int AS enviados,
+      -- Lo mismo que cuenta el tope del worker: solo lo automático (prioridad 3 a 5), no las respuestas.
+      count(*) FILTER (WHERE status = 'sent' AND priority >= 3 AND sent_at >= now() - interval '24 hours')::int AS enviados,
       count(*) FILTER (WHERE status IN ('pending', 'processing'))::int AS en_cola,
       count(*) FILTER (WHERE status IN ('failed', 'dead_letter') AND created_at >= now() - interval '24 hours')::int AS fallidos
     FROM whatsapp_outbound_queue
+  `);
+
+  const { rows: equipo } = await db.execute<{ total: number; vinculados: number }>(sql`
+    SELECT
+      count(*)::int AS total,
+      count(*) FILTER (WHERE whatsapp_verified_phone_hash IS NOT NULL)::int AS vinculados
+    FROM user_profiles
+    WHERE status = 'active'
   `);
 
   const haceDosMin = Date.now() - 2 * 60 * 1000;
@@ -187,7 +199,9 @@ export async function obtenerResumenCuentaWhatsapp(alcance: UserNetworkScope): P
     lastError: cuenta.lastError,
     lastHeartbeatAt: cuenta.lastHeartbeatAt ? cuenta.lastHeartbeatAt.toISOString() : null,
     workerActivo,
-    geminiActivo: Boolean(process.env.GEMINI_API_KEY?.trim())
+    geminiActivo: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    equipoTotal: equipo[0]?.total ?? 0,
+    equipoVinculado: equipo[0]?.vinculados ?? 0
   };
 }
 

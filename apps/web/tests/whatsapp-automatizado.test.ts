@@ -345,7 +345,13 @@ describe("WhatsApp automatizado: permisos, privacidad, bot, alertas y migración
     }
 
     como("MA");
-    expect((await rutaCuenta.GET()).status).toBe(200);
+    const rCuentaMaestro = await rutaCuenta.GET();
+    expect(rCuentaMaestro.status).toBe(200);
+    // «Pasos para encender WhatsApp» cuenta cuántas personas del equipo ya ligaron su WhatsApp.
+    const resumen = (await rCuentaMaestro.json()) as { equipoTotal: number; equipoVinculado: number };
+    expect(resumen.equipoTotal).toBeGreaterThan(0);
+    expect(resumen.equipoVinculado).toBeGreaterThanOrEqual(0);
+    expect(resumen.equipoVinculado).toBeLessThanOrEqual(resumen.equipoTotal);
     // Un ciudadano del padrón o la cuenta de otra persona: rechazado, sin escribir nada a su nombre.
     expect((await simular("3311002200")).status).toBe(400);
     await ligarWhatsapp("L2", "3355500010");

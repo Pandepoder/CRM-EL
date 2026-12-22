@@ -454,7 +454,9 @@ Siguen existiendo solo para que un enlace o marcador viejo no se rompa.
 - **Quién entra:** `admin`, `direction`, `territorial_coordinator` (`capacidades.ts`, `MANDO`). Las pestañas de
   campañas y reglas automáticas son solo para administración; **conexión/pruebas (QR, límite diario y simulador)
   solo para el maestro**, porque la línea es una sola para todo el estado (`/api/whatsapp/cuenta` y
-  `/api/whatsapp/simular` responden 403 a cualquier otra cuenta).
+  `/api/whatsapp/simular` responden 403 a cualquier otra cuenta). Esa pestaña abre con «Pasos para encender
+  WhatsApp» (`PasosConexion.tsx`): servicio encendido, línea conectada, IA (opcional) y equipo con WhatsApp ligado,
+  cada uno con su estado real y qué hacer, sin comandos; el botón principal es «Conectar WhatsApp».
 - **Quién ve qué:** el maestro ve todas las conversaciones (si abre la de un ciudadano queda en `audit_logs` con
   `master.view`); la administración municipal, las de su municipio y su gente; dirección y líder, solo las de
   ciudadanos o integrantes dentro de su alcance (`contactosVisibles` / `allowedUserIds`). Un id fuera de alcance

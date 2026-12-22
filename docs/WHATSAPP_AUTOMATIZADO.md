@@ -157,7 +157,8 @@ la misma felicitación el mismo día/año):
      una sesión vinculada en el volumen `tonala_os_whatsapp_auth`, reconecta automáticamente).
 3. Entra con la cuenta del **administrador maestro** a **`/whatsapp` → Conexión QR y pruebas** (la línea es una sola
    para todo el estado: la administración municipal no ve esta pestaña) y pulsa
-   **«Conectar / Generar QR»**.
+   **«Conectar WhatsApp»**. Arriba, «Pasos para encender WhatsApp» dice en palabras sencillas qué está listo y
+   qué falta (servicio encendido, línea conectada, IA opcional y cuántas personas del equipo ya ligaron su WhatsApp).
 4. En el celular dedicado abre **WhatsApp → Dispositivos vinculados → Vincular un dispositivo** y
    escanea el QR que aparece en pantalla.
 5. Para probar el bot sin mandar mensajes reales, usa el **Simulador** en esa misma pestaña. Lo que hace

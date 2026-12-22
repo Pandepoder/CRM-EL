@@ -25,6 +25,8 @@ import { avisar } from "@/lib/avisos";
 import { MUNICIPIOS_JALISCO } from "@/lib/municipios-jalisco";
 import type { ConversacionListaItem, ResumenCuentaWhatsapp } from "@/lib/whatsapp-servicio";
 
+import { PasosConexion } from "./PasosConexion";
+
 type TabKey = "conversaciones" | "campanas" | "reglas" | "conexion";
 
 type CuentaConQr = ResumenCuentaWhatsapp & { qrDataUrl?: string | null };
@@ -1105,32 +1107,11 @@ export default function WhatsappClient({
                   </h2>
                 </div>
                 <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 uppercase">
-                  {cuenta?.provider === "meta" ? "Meta oficial" : cuenta?.provider === "mock" ? "Pruebas" : "Baileys · Temporal"}
+                  {cuenta?.provider === "meta" ? "Meta oficial" : cuenta?.provider === "mock" ? "Pruebas" : "Por QR · temporal"}
                 </span>
               </div>
 
-              {(cuenta?.provider ?? "baileys") === "baileys" && (
-                <div className="p-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-xs text-sky-950 space-y-1">
-                  <p className="font-extrabold">Modo temporal por QR (hasta nuevo aviso)</p>
-                  <p className="leading-relaxed">
-                    Esta conexión gratuita funciona para operar de inmediato con un <strong>número dedicado de campaña</strong> (no personal)
-                    y tope diario moderado. Cuando decidan pasar a <strong>Meta WhatsApp Cloud API</strong>, solo se cambia{" "}
-                    <code className="font-mono bg-sky-100 px-1 rounded">WHATSAPP_PROVIDER=meta</code> y sus 4 credenciales en{" "}
-                    <code className="font-mono bg-sky-100 px-1 rounded">.env</code> sin perder historial ni reglas.
-                  </p>
-                </div>
-              )}
-
-              {!cuenta?.workerActivo && (
-                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
-                  <p className="font-extrabold">El proceso de WhatsApp no está corriendo todavía.</p>
-                  <p>
-                    En local arráncalo con <code className="font-mono bg-amber-100 px-1 rounded">pnpm whatsapp:worker</code>; en el servidor
-                    corre solo con <code className="font-mono bg-amber-100 px-1 rounded">docker compose up -d --build</code>.
-                  </p>
-                </div>
-              )}
-
+              <PasosConexion cuenta={cuenta} hayQr={Boolean(cuenta?.qrDataUrl)} />
               {cuenta?.lastError && (
                 <p className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800">{cuenta.lastError}</p>
               )}
@@ -1163,7 +1144,7 @@ export default function WhatsappClient({
               ) : (
                 <div className="p-5 rounded-2xl bg-slate-50 border border-dashed border-gray-300 text-center space-y-2">
                   <p className="text-sm font-bold text-gray-700">Sin sesión vinculada</p>
-                  <p className="text-xs text-gray-500">Pulsa «Conectar / Generar QR» para mostrar el código de vinculación.</p>
+                  <p className="text-xs text-gray-500">Pulsa «Conectar WhatsApp» para mostrar el código que se escanea con el celular.</p>
                 </div>
               )}
 
@@ -1175,7 +1156,7 @@ export default function WhatsappClient({
                     onClick={() => void handleComandoCuenta("connect")}
                     className="flex-1 min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
                   >
-                    Conectar / Generar QR
+                    Conectar WhatsApp
                   </button>
                   <button
                     type="button"

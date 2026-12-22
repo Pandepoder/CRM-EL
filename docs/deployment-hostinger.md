@@ -46,7 +46,7 @@ Esta guía describe cómo desplegar Tonalá OS en un VPS de Hostinger utilizando
 
 ## WhatsApp automatizado (modo QR temporal hasta nuevo aviso)
 
-- Por omisión `WHATSAPP_PROVIDER=baileys` usa vinculación gratuita por código QR como **solución temporal** hasta migrar a Meta WhatsApp Cloud API. Al desplegar, `whatsapp-worker` espera en estado `disconnected` hasta que administración pulse **«Conectar / Generar QR»** en `/whatsapp` (si ya había sesión guardada en `tonala_os_whatsapp_auth`, reconecta automáticamente).
+- Por omisión `WHATSAPP_PROVIDER=baileys` usa vinculación gratuita por código QR como **solución temporal** hasta migrar a Meta WhatsApp Cloud API. Al desplegar, `whatsapp-worker` espera en estado `disconnected` hasta que el administrador maestro pulse **«Conectar WhatsApp»** en `/whatsapp` → «Conexión QR y pruebas» (si ya había sesión guardada en `tonala_os_whatsapp_auth`, reconecta automáticamente).
 - **IA opcional:** agrega `GEMINI_API_KEY` en `.env` para interpretar lenguaje natural, notas de voz y fotos con `gemini-4-hydrogen`. Sin ella funcionan todos los comandos y reglas locales sin costo.
 - **Migración futura a Meta:** cambia `WHATSAPP_PROVIDER=meta` y agrega las 4 variables `WHATSAPP_META_*` en `.env`; el paso a paso completo vive en [`docs/WHATSAPP_AUTOMATIZADO.md`](WHATSAPP_AUTOMATIZADO.md).
 
