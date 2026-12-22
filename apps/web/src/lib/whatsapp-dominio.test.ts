@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   aclaroGuardarRepetido,
+  coloniaParaMensaje,
+  EJEMPLO_DE_VISTA_PREVIA,
   esComandoBaja,
   esCumpleanosHoy,
   estaEnHorarioPermitido,
@@ -10,15 +12,33 @@ import {
   extraerRespuestaConfirmacion,
   extraerSlugRegistro,
   extraerSlugUnirme,
+  fechaConmemorativaValida,
+  horaDeEnvioValida,
+  HORA_MAXIMA_DE_ENVIO,
+  HORA_MINIMA_DE_ENVIO,
   interpretarConReglas,
   jidATelefono,
+  MARCADORES_POR_TIPO,
+  municipioParaMensaje,
+  nombreDeSolicitudValido,
+  nombreParaSaludo,
   quitarDatosDeContacto,
+  REGLAS_POR_OMISION,
   renderizarPlantilla,
+  resumenDeAgenda,
+  resumenDeStock,
+  revisarMarcadores,
+  separarNombreYCorreo,
   siguienteMomentoPermitido,
   telefonoAJidBaileys,
   telefonoNacional10,
   telefonoParaMeta,
-  variantesDeTelefono
+  TOPE_DE_CAMPANA,
+  variantesDeTelefono,
+  usaMarcador,
+  vistaPrevia,
+  vistaPreviaSinDatos,
+  type TipoDeMensaje
 } from "./whatsapp-dominio";
 
 describe("whatsapp-dominio: teléfonos y JIDs", () => {
@@ -177,5 +197,255 @@ describe("siguienteMomentoPermitido y palabras de baja", () => {
     expect(esComandoBaja("CANCELAR")).toBe(true);
     expect(esComandoBaja("No más mensajes")).toBe(true);
     expect(esComandoBaja("cancelar mi cita de mañana")).toBe(false);
+  });
+});
+
+/** Error de revisarMarcadores, o "" si la plantilla pasa. */
+const errorDe = (plantilla: string, tipo: TipoDeMensaje) => {
+  const r = revisarMarcadores(plantilla, tipo);
+  return r.ok ? "" : r.error;
+};
+
+describe("marcadores de cada tipo de mensaje", () => {
+  it("cada tipo tiene su lista, con etiqueta corta y ejemplo", () => {
+    const claves = (tipo: TipoDeMensaje) => MARCADORES_POR_TIPO[tipo].map((m) => m.clave);
+    expect(claves("campana")).toEqual(["nombre", "nombre_completo", "municipio", "colonia"]);
+    expect(claves("cumpleanos")).toEqual(["nombre", "nombre_completo", "municipio", "colonia"]);
+    expect(claves("fecha_conmemorativa")).toEqual(["nombre", "nombre_completo", "municipio", "colonia"]);
+    expect(claves("agenda_diaria")).toEqual(["nombre", "nombre_completo", "resumen", "enlace"]);
+    expect(claves("stock_bajo")).toEqual(["nombre", "nombre_completo", "municipio", "resumen", "enlace"]);
+    expect(claves("incidencias_rezagadas")).toEqual(["nombre", "nombre_completo", "resumen", "enlace"]);
+    expect(MARCADORES_POR_TIPO.campana.map((m) => m.etiqueta)).toEqual(["Nombre", "Nombre completo", "Municipio", "Colonia"]);
+    for (const lista of Object.values(MARCADORES_POR_TIPO)) {
+      for (const m of lista) expect(m.ejemplo).toBe(EJEMPLO_DE_VISTA_PREVIA[m.clave]);
+    }
+  });
+});
+
+describe("revisarMarcadores", () => {
+  it("acepta marcadores bien escritos, con mayúsculas, acentos o espacios dentro de las llaves", () => {
+    expect(revisarMarcadores("¡Hola, {{nombre}}! Saludos a {{colonia}} en {{municipio}}.", "campana")).toEqual({ ok: true });
+    expect(revisarMarcadores("{{Nombre}}, te invitamos", "campana")).toEqual({ ok: true });
+    expect(revisarMarcadores("{{NOMBRE}} {{ nombre_completo }} {{Nómbre}}", "cumpleanos")).toEqual({ ok: true });
+    expect(revisarMarcadores("Texto sin marcadores.", "fecha_conmemorativa")).toEqual({ ok: true });
+  });
+
+  it("rechaza la llave sencilla y sugiere la forma correcta", () => {
+    expect(errorDe("Hola {Nombre}, te invitamos", "campana")).toBe("El marcador {Nombre} no existe. Usa {{nombre}}.");
+    expect(errorDe("Hola {nombre}, te saluda el equipo.", "campana")).toBe("El marcador {nombre} no existe. Usa {{nombre}}.");
+  });
+
+  it("rechaza {{nombre completo}} con espacio y sugiere {{nombre_completo}}", () => {
+    expect(errorDe("Hola {{nombre completo}}", "campana")).toBe("El marcador {{nombre completo}} no existe. Usa {{nombre_completo}}.");
+  });
+
+  it("rechaza un marcador que no existe y dice cuáles sirven", () => {
+    expect(errorDe("Hola {{nombre}} {{apellido}}", "campana")).toBe(
+      "El marcador {{apellido}} no existe. Puedes usar: {{nombre}}, {{nombre_completo}}, {{municipio}} y {{colonia}}."
+    );
+    // Si se parece a uno que sirve, lo sugiere.
+    expect(errorDe("Hola {{nombr}}", "campana")).toBe("El marcador {{nombr}} no existe. Usa {{nombre}}.");
+  });
+
+  it("rechaza un marcador que existe pero no sirve en ese tipo de mensaje", () => {
+    expect(errorDe("Buenos días, {{nombre}}, de {{colonia}}", "agenda_diaria")).toBe(
+      "En este mensaje no se puede usar {{colonia}}. Puedes usar: {{nombre}}, {{nombre_completo}}, {{resumen}} y {{enlace}}."
+    );
+    expect(errorDe("Hola {{Colonia}}", "agenda_diaria")).toContain("{{Colonia}}");
+    expect(errorDe("Hola {{enlace}}", "campana")).toContain("En este mensaje no se puede usar {{enlace}}.");
+  });
+
+  it("rechaza llaves sin cerrar, sin abrir, de más o vacías", () => {
+    expect(errorDe("Hola {{nombre, te invitamos", "campana")).toBe("Al marcador {{nombre le falta cerrar con }}. Usa {{nombre}}.");
+    expect(errorDe("Hola {{nombre}, te invitamos", "campana")).toBe("Al marcador {{nombre} le falta cerrar con }}. Usa {{nombre}}.");
+    expect(errorDe("Hola nombre}}, te invitamos", "campana")).toBe("Al marcador nombre}} le falta abrir con {{. Usa {{nombre}}.");
+    expect(errorDe("Hola {{{nombre}}}", "campana")).toBe("El marcador {{{nombre}}} tiene llaves de más. Usa {{nombre}}.");
+    expect(errorDe("Hola {{}}", "campana")).toContain("llaves vacías");
+    expect(errorDe("Hola {{", "campana")).toContain("le falta cerrar con }}");
+    expect(errorDe("Hola { amigos", "campana")).toContain("llave suelta");
+  });
+
+  it("todas las plantillas que vienen de fábrica pasan la revisión con su tipo", () => {
+    for (const regla of REGLAS_POR_OMISION) {
+      expect(revisarMarcadores(regla.messageTemplate, regla.kind), regla.name).toEqual({ ok: true });
+    }
+  });
+});
+
+describe("renderizarPlantilla y vistaPrevia", () => {
+  it("busca la clave sin importar mayúsculas ni acentos", () => {
+    expect(renderizarPlantilla("{{Nombre}}, te invitamos al evento", { nombre: "Ana" })).toBe("Ana, te invitamos al evento");
+    expect(renderizarPlantilla("Hola {{NOMBRE}} de {{Municipio}}", { nombre: "Ana", municipio: "Tonalá" })).toBe("Hola Ana de Tonalá");
+    expect(renderizarPlantilla("Hola {{nómbre}}", { nombre: "Ana" })).toBe("Hola Ana");
+  });
+
+  it("limpia lo que deja un dato vacío", () => {
+    expect(renderizarPlantilla("¡Hola, {{nombre}}!", { nombre: "" })).toBe("¡Hola!");
+    expect(renderizarPlantilla("¡Hola, {{nombre}}! Te saludamos", { nombre: null })).toBe("¡Hola! Te saludamos");
+    expect(renderizarPlantilla("Vecino de la colonia {{colonia}}.", { colonia: "" })).toBe("Vecino de la colonia.");
+    expect(renderizarPlantilla("Aviso de Logística ({{municipio}}): {{resumen}}.", { municipio: "", resumen: "3 lonas" })).toBe(
+      "Aviso de Logística: 3 lonas."
+    );
+    expect(renderizarPlantilla("{{nombre}}, te invitamos al evento", { nombre: undefined })).toBe("Te invitamos al evento");
+    expect(renderizarPlantilla("Hola {{nombre}} {{apellido}}, de {{colonia}}.", { nombre: "María José" })).toBe(
+      "Hola María José, de."
+    );
+    expect(renderizarPlantilla("Buenos días, {{nombre}}. Tienes pendientes", { nombre: "Ma." })).toBe(
+      "Buenos días, Ma. Tienes pendientes"
+    );
+    expect(renderizarPlantilla("Hola  {{nombre}}\nSegundo renglón", { nombre: "MARIA  GUADALUPE" })).toBe(
+      "Hola MARIA GUADALUPE\nSegundo renglón"
+    );
+  });
+
+  it("no toca lo que el admin escribió bien: emoticones y puntos suspensivos", () => {
+    expect(renderizarPlantilla("Gracias, {{nombre}} :) Te esperamos...", { nombre: "Ana" })).toBe("Gracias, Ana :) Te esperamos...");
+  });
+
+  it("las plantillas de fábrica no cambian cuando todos sus datos vienen llenos", () => {
+    for (const regla of REGLAS_POR_OMISION) {
+      const directo = regla.messageTemplate.replace(/\{\{(\w+)\}\}/g, (_m, clave: string) => EJEMPLO_DE_VISTA_PREVIA[clave] ?? "");
+      expect(renderizarPlantilla(regla.messageTemplate, EJEMPLO_DE_VISTA_PREVIA), regla.name).toBe(directo);
+    }
+  });
+
+  it("la vista previa arma el mensaje con datos de ejemplo", () => {
+    expect(vistaPrevia("¡Hola, {{Nombre}}! Saludos a la colonia {{colonia}} de {{municipio}}.")).toBe(
+      "¡Hola, María! Saludos a la colonia Centro de Tonalá."
+    );
+    expect(vistaPrevia("{{nombre_completo}}: {{resumen}} en {{enlace}}")).toBe("María López Hernández: 2 visitas para hoy en https://…/equipo");
+  });
+
+  it("la vista previa de Logística y de la agenda enseña un resumen y un enlace como los que de verdad salen", () => {
+    const logistica = vistaPrevia("Aviso de Logística ({{municipio}}): {{resumen}}. Revísalo en {{enlace}}", "stock_bajo");
+    expect(logistica).toBe("Aviso de Logística (Tonalá): Despensa en Bodega Centro tiene 3 unidad(es) (mínimo 5). Revísalo en https://…/logistica");
+    expect(logistica).not.toContain("visitas");
+    expect(vistaPrevia("Buenos días, {{nombre}}. Tienes {{resumen}}. Revísala en {{enlace}}", "agenda_diaria")).toBe(
+      "Buenos días, María. Tienes 1 actividad(es) vencida(s) y 2 próxima(s) en las siguientes 24 h. Revísala en https://…/equipo"
+    );
+    // El motor y la vista previa arman el resumen con las mismas funciones.
+    expect(resumenDeAgenda(3, 0)).toBe("3 actividad(es) vencida(s) y 0 próxima(s) en las siguientes 24 h");
+    expect(resumenDeStock({ nombre: "Lonas", bodega: "Bodega Norte", cantidad: 2, minimo: 10 })).toBe("Lonas en Bodega Norte tiene 2 unidad(es) (mínimo 10)");
+  });
+
+  it("enseña cómo le llega a quien no tiene colonia o municipio registrados", () => {
+    expect(usaMarcador("Hola {{Colonia}}", "colonia")).toBe(true);
+    expect(usaMarcador("Hola {colonia}", "colonia")).toBe(false);
+    expect(vistaPreviaSinDatos("Hola {{nombre}}, vecina de {{colonia}}.")).toEqual({ faltan: ["colonia"], texto: "Hola María, vecina de." });
+    expect(vistaPreviaSinDatos("Hola {{nombre}}, vecino de la colonia {{colonia}} en {{municipio}}.")).toEqual({
+      faltan: ["colonia", "municipio"],
+      texto: "Hola María, vecino de la colonia en."
+    });
+    expect(vistaPreviaSinDatos("Hola {{nombre}}")).toBeNull();
+    // En la agenda no hay colonia: no se enseña nada de más.
+    expect(vistaPreviaSinDatos("Hola {{nombre}} de {{colonia}}", "agenda_diaria")).toBeNull();
+  });
+});
+
+describe("nombres, colonias y municipios en un mensaje", () => {
+  it("nombreParaSaludo toma el nombre de pila de la cuenta, sin títulos ni punto final", () => {
+    expect(nombreParaSaludo("Lic. Ana López")).toBe("Ana");
+    expect(nombreParaSaludo("Ma. Guadalupe Torres")).toBe("Ma. Guadalupe");
+    expect(nombreParaSaludo("J. Jesús Pérez")).toBe("J. Jesús");
+    expect(nombreParaSaludo("José Luis Hernández")).toBe("José");
+    expect(nombreParaSaludo("  maría  ")).toBe("maría");
+    expect(nombreParaSaludo("Dra.")).toBe("Dra");
+    expect(nombreParaSaludo("")).toBe("");
+    expect(nombreParaSaludo("ING ROBERTO SALAS")).toBe("ROBERTO");
+    expect(nombreParaSaludo("Sra. Doña Rosa Pérez")).toBe("Rosa");
+    expect(nombreParaSaludo("Ma. de la Luz Ramírez")).toBe("Ma. de la Luz");
+    expect(nombreParaSaludo("Lic.Ana")).toBe("Ana");
+    expect(nombreParaSaludo("Fco.")).toBe("Fco");
+  });
+
+  it("coloniaParaMensaje deja vacío lo que es relleno", () => {
+    expect(coloniaParaMensaje("Por identificar")).toBe("");
+    expect(coloniaParaMensaje("POR IDENTIFICAR")).toBe("");
+    expect(coloniaParaMensaje("Centro")).toBe("Centro");
+    expect(coloniaParaMensaje("  Loma   Dorada ")).toBe("Loma Dorada");
+    for (const relleno of ["Sin colonia", "Desconocida", "N/A", "NA", "-", ".", "0", null, undefined, ""]) {
+      expect(coloniaParaMensaje(relleno), String(relleno)).toBe("");
+    }
+  });
+
+  it("coloniaParaMensaje también deja vacíos los rellenos del importador y los que traen punto al final", () => {
+    for (const relleno of ["S/N", "s/n", "Ninguno", "No tiene", "Por identificar.", "sin datos", "Sin nombre", "null", "Ninguna!"]) {
+      expect(coloniaParaMensaje(relleno), relleno).toBe("");
+    }
+    expect(coloniaParaMensaje("Las Pintas")).toBe("Las Pintas");
+    expect(coloniaParaMensaje("Nápoles")).toBe("Nápoles");
+  });
+
+  it("municipioParaMensaje deja vacío el «General (estatal)»", () => {
+    expect(municipioParaMensaje("General (estatal)", "general")).toBe("");
+    expect(municipioParaMensaje("General (estatal)")).toBe("");
+    expect(municipioParaMensaje("Tonalá", "municipio")).toBe("Tonalá");
+    expect(municipioParaMensaje("Tonalá", "general")).toBe("");
+    expect(municipioParaMensaje(null)).toBe("");
+  });
+});
+
+describe("separarNombreYCorreo (solicitud por WhatsApp)", () => {
+  it("quita el correo aunque venga con mayúsculas y lo devuelve en minúsculas", () => {
+    expect(separarNombreYCorreo("Carlos Ruiz López\nCarlos@gmail.com")).toEqual({ nombre: "Carlos Ruiz López", correo: "carlos@gmail.com" });
+    expect(separarNombreYCorreo("Ana Pérez ana.perez@Correo.com.mx")).toEqual({ nombre: "Ana Pérez", correo: "ana.perez@correo.com.mx" });
+  });
+
+  it("quita frases de relleno al inicio, en medio y al final", () => {
+    expect(separarNombreYCorreo("Mi nombre es Carlos Ruiz y mi correo es carlos@gmail.com")).toEqual({
+      nombre: "Carlos Ruiz",
+      correo: "carlos@gmail.com"
+    });
+    expect(separarNombreYCorreo("Hola, buenas tardes. Me llamo Rosa María Díaz, correo: rosa@x.mx")).toEqual({
+      nombre: "Rosa María Díaz",
+      correo: "rosa@x.mx"
+    });
+    expect(separarNombreYCorreo("Soy Luis Gómez y")).toEqual({ nombre: "Luis Gómez", correo: "" });
+  });
+
+  it("quita despedidas, el celular y los emojis que la gente escribe junto a su nombre", () => {
+    const nombreDe = (texto: string) => separarNombreYCorreo(texto).nombre;
+    expect(nombreDe("Carlos Ruiz López, carlos@correo.com, gracias!")).toBe("Carlos Ruiz López");
+    expect(nombreDe("Carlos Ruiz López carlos@correo.com Saludos")).toBe("Carlos Ruiz López");
+    expect(nombreDe("Carlos Ruiz López\ncarlos@correo.com\nGracias 🙏")).toBe("Carlos Ruiz López");
+    expect(nombreDe("Me llamo María de los Ángeles Peña y mi correo electrónico es MAngeles.Pena@Gmail.com, saludos")).toBe(
+      "María de los Ángeles Peña"
+    );
+    expect(nombreDe("Carlos Ruiz López carlos@correo.com cel 3312345678")).toBe("Carlos Ruiz López");
+    expect(separarNombreYCorreo("Me llamo José Ñúñez y mi email es JOSE@YAHOO.COM.MX gracias")).toEqual({
+      nombre: "José Ñúñez",
+      correo: "jose@yahoo.com.mx"
+    });
+    expect(nombreDe("Muchas gracias, Ana Telma Pérez, Tel.: 33 1234 5678, ana@x.mx 👍🏽")).toBe("Ana Telma Pérez");
+  });
+
+  it("nombreDeSolicitudValido pide dos palabras o más, sin @, de 3 a 120 caracteres", () => {
+    expect(nombreDeSolicitudValido("Carlos Ruiz")).toBe(true);
+    expect(nombreDeSolicitudValido("Carlos")).toBe(false);
+    expect(nombreDeSolicitudValido("Carlos ruiz@x")).toBe(false);
+    expect(nombreDeSolicitudValido("A B")).toBe(true);
+    expect(nombreDeSolicitudValido(`Ana ${"x".repeat(120)}`)).toBe(false);
+    // Con números no es un nombre (quedó un teléfono o una dirección).
+    expect(nombreDeSolicitudValido("Carlos Ruiz 3312")).toBe(false);
+  });
+});
+
+describe("validadores de reglas", () => {
+  it("la hora de envío va de 8 a 20", () => {
+    expect([HORA_MINIMA_DE_ENVIO, HORA_MAXIMA_DE_ENVIO, TOPE_DE_CAMPANA]).toEqual([8, 20, 5000]);
+    expect(horaDeEnvioValida(7)).toBe(false);
+    expect(horaDeEnvioValida(8)).toBe(true);
+    expect(horaDeEnvioValida(20)).toBe(true);
+    expect(horaDeEnvioValida(21)).toBe(false);
+    expect(horaDeEnvioValida(9.5)).toBe(false);
+  });
+
+  it("la fecha conmemorativa tiene que existir; el 29 de febrero sí vale", () => {
+    expect(fechaConmemorativaValida(31, 4)).toBe(false);
+    expect(fechaConmemorativaValida(29, 2)).toBe(true);
+    expect(fechaConmemorativaValida(30, 2)).toBe(false);
+    expect(fechaConmemorativaValida(24, 12)).toBe(true);
+    expect(fechaConmemorativaValida(1, 13)).toBe(false);
+    expect(fechaConmemorativaValida(0, 1)).toBe(false);
   });
 });

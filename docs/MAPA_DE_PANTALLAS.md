@@ -449,8 +449,12 @@ Siguen existiendo solo para que un enlace o marcador viejo no se rompa.
   el adaptador y webhook firmado para migrar a **Meta WhatsApp Cloud API** cambiando únicamente
   `WHATSAPP_PROVIDER=meta` y sus 4 credenciales en `.env` (ver `docs/WHATSAPP_AUTOMATIZADO.md`).
 - **Para qué:** conectar la línea oficial de WhatsApp (QR temporal Baileys o Meta Cloud API), ver y
-  responder conversaciones dentro del alcance, probar el intérprete de IA/comandos, crear y aprobar campañas
-  conmemorativas y activar cumpleaños automáticos y alertas operativas.
+  responder conversaciones dentro del alcance, probar el intérprete de IA/comandos, crear, corregir y aprobar
+  campañas conmemorativas y activar y editar cumpleaños automáticos y alertas operativas. Las reglas se editan
+  (texto y hora de 8 a 20; en las fechas, también nombre, día y mes) y las campañas se corrigen en borrador o
+  pausadas. El editor de mensaje pone los datos de la persona con botones y enseña una vista previa (también la de
+  quien no tiene colonia); «Aprobar y enviar» y «Cancelar campaña» piden confirmación. Quien administra sin
+  municipio no ve el alta de campañas ni de fechas, sino un recuadro que le pide que le asignen uno.
 - **Quién entra:** `admin`, `direction`, `territorial_coordinator` (`capacidades.ts`, `MANDO`). Las pestañas de
   campañas y reglas automáticas son solo para administración; **conexión/pruebas (QR, límite diario y simulador)
   solo para el maestro**, porque la línea es una sola para todo el estado (`/api/whatsapp/cuenta` y
@@ -469,9 +473,12 @@ Siguen existiendo solo para que un enlace o marcador viejo no se rompa.
   WhatsApp propio con código de 6 dígitos y configurar preferencias de alertas; insignia y envío rápido en la ficha
   del ciudadano (`/crm/contacts/[id]`).
 - **Guía completa y migración a Meta:** `docs/WHATSAPP_AUTOMATIZADO.md`.
-- **Archivos:** `whatsapp/page.tsx`, `WhatsappClient.tsx`, `components/MiWhatsappPerfil.tsx`,
-  `components/EstadoWhatsappCiudadano.tsx`, `app/activar-cuenta/*`, `lib/whatsapp-dominio.ts`,
-  `lib/whatsapp-ia.ts`, `lib/whatsapp-servicio.ts`, `lib/whatsapp-bot-servicio.ts`, `scripts/whatsapp/worker.ts`.
+- **Archivos:** `whatsapp/page.tsx`, `WhatsappClient.tsx`, `PestanaCampanas.tsx` (alta, lista, editar, aprobar y
+  cancelar campañas), `PestanaReglas.tsx` (reglas automáticas y alta de fechas), `EditorDeMensaje.tsx` (marcadores
+  y vista previa), `VentanaConfirmar.tsx`, `peticiones.ts` (peticiones que nunca se quedan trabadas),
+  `PasosConexion.tsx`, `components/MiWhatsappPerfil.tsx`, `components/EstadoWhatsappCiudadano.tsx`,
+  `app/activar-cuenta/*`, `lib/whatsapp-dominio.ts`, `lib/whatsapp-ia.ts`, `lib/whatsapp-servicio.ts`,
+  `lib/whatsapp-bot-servicio.ts`, `scripts/whatsapp/worker.ts`, `scripts/whatsapp/antes-de-enviar.ts`.
 - **APIs:** `/api/whatsapp/cuenta`, `/api/whatsapp/conversaciones/consulta`, `/api/whatsapp/conversaciones/[id]`,
   `/api/whatsapp/mensajes`, `/api/whatsapp/campanas` (y `[id]`), `/api/whatsapp/reglas`, `/api/whatsapp/vincular`,
   `/api/whatsapp/simular`, `/api/whatsapp/contacto/[id]`, `/api/webhooks/whatsapp`, `/api/public/activar-cuenta`.
@@ -479,7 +486,7 @@ Siguen existiendo solo para que un enlace o marcador viejo no se rompa.
   `account_activation_tokens`, `whatsapp_sessions`, `whatsapp_campaigns`, `whatsapp_automation_rules`,
   `whatsapp_outbound_queue`, `whatsapp_dispatch_log` y columnas aditivas en `user_profiles`, `contacts`,
   `inbox_conversations` e `inbox_messages`).
-- **Pruebas:** `src/lib/whatsapp-dominio.test.ts`, `tests/whatsapp-automatizado.test.ts`.
+- **Pruebas:** `src/lib/whatsapp-dominio.test.ts`, `tests/whatsapp-automatizado.test.ts`, `tests/whatsapp-mensajes.test.ts`.
 
 ### Activar cuenta · `/activar-cuenta` (pública)
 

@@ -5,6 +5,9 @@ import { schema } from "@tonala/shared/database";
 
 import { getDatabaseClient } from "@/lib/db-client";
 
+/** Motivo que queda en la cola de WhatsApp: reanudar o corregir una campaña no revive estos mensajes. */
+export const MOTIVO_FICHA_DADA_DE_BAJA = "El ciudadano se dio de baja del padrón.";
+
 /**
  * Dar de baja a un ciudadano. Es la única forma de quitarlo del padrón que ofrece el sistema.
  *
@@ -17,7 +20,8 @@ import { getDatabaseClient } from "@/lib/db-client";
  * La baja conserva todo el historial: la ficha pasa a `inactive` y deja de contarse en el
  * directorio, el mapa y los tableros, que ya filtran por `status = 'active'`. Queda una fila en
  * `audit_logs` con quién y cuándo. Las visitas que seguían agendadas se cierran como rechazadas,
- * para que no queden en la agenda de nadie.
+ * para que no queden en la agenda de nadie. Lo que tenía en la cola de WhatsApp (una campaña, su
+ * cumpleaños) se cancela en la misma transacción: antes le llegaba aunque ya no estuviera en el padrón.
  *
  * Quién puede hacerlo lo decide quien llama (hoy, solo administración).
  *
@@ -33,6 +37,12 @@ export async function darDeBajaCiudadano(contactId: string, actor: ActorContext)
       .returning({ id: schema.contacts.id });
     if (desactivados.length === 0) return false;
 
+    const mensajesCancelados = await tx
+      .update(schema.whatsappOutboundQueue)
+      .set({ status: "cancelled", lastError: MOTIVO_FICHA_DADA_DE_BAJA })
+      .where(and(eq(schema.whatsappOutboundQueue.contactId, contactId), eq(schema.whatsappOutboundQueue.status, "pending")))
+      .returning({ id: schema.whatsappOutboundQueue.id });
+
     await tx.insert(schema.auditLogs).values({
       actorUserId: actor.actorId,
       action: "contacts.deactivate",
@@ -40,7 +50,7 @@ export async function darDeBajaCiudadano(contactId: string, actor: ActorContext)
       entityId: contactId,
       correlationId: actor.correlationId,
       beforeData: null,
-      afterData: { status: "inactive" }
+      afterData: { status: "inactive", mensajesDeWhatsappCancelados: mensajesCancelados.length }
     });
 
     const agendadas = and(eq(schema.visits.contactId, contactId), eq(schema.visits.status, "scheduled"));

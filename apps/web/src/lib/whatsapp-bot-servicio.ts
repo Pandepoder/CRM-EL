@@ -30,7 +30,10 @@ import {
   extraerRespuestaConfirmacion,
   extraerSlugRegistro,
   extraerSlugUnirme,
+  nombreDeSolicitudValido,
+  nombreParaSaludo,
   quitarDatosDeContacto,
+  separarNombreYCorreo,
   telefonoNacional10,
   textoAyudaEquipo,
   textoBienvenidaCiudadano,
@@ -43,11 +46,14 @@ import {
   cancelarPendientesPorBaja,
   consumirCodigoVinculacion,
   crearEnlaceActivacionCuenta,
+  darDeBajaElTelefono,
   encolarAlertaIncidenciaNueva,
   encolarAlertaSolicitudBrigada,
   encolarAvisoMensajeCiudadano,
   encolarMensajeWhatsapp,
-  urlBaseDeLaApp
+  huellasDelTelefono,
+  urlBaseDeLaApp,
+  volverAAceptarMensajesDelTelefono
 } from "@/lib/whatsapp-servicio";
 
 const convs = schema.inboxConversations;
@@ -211,6 +217,16 @@ async function guardarSesion(
         updatedAt: new Date()
       }
     });
+}
+
+/** ¿Ese correo ya tiene una cuenta o una solicitud en revisión? (sin importar mayúsculas) */
+async function correoYaUsado(correo: string): Promise<boolean> {
+  const [fila] = await getDatabaseClient()
+    .select({ id: schema.userProfiles.id })
+    .from(schema.userProfiles)
+    .where(sql`lower(${schema.userProfiles.email}) = ${correo.toLowerCase()}`)
+    .limit(1);
+  return Boolean(fila);
 }
 
 async function limpiarSesion(conversationId: string) {
@@ -541,10 +557,8 @@ async function ejecutarBorradorConfirmado(
     // Auto-registro ciudadano sin oráculo: si el teléfono ya existe, se agradece igual sin revelar que estaba en el padrón.
     const existente = contactoIdActual ?? (await ciudadanoConElTelefono(remitenteTel));
     if (existente) {
-      await db
-        .update(schema.contacts)
-        .set({ whatsappOptIn: true, whatsappOptInAt: new Date(), whatsappOptInSource: "whatsapp", whatsappOptOutAt: null })
-        .where(eq(schema.contacts.id, existente));
+      // Igual que la baja, vale para todas las fichas de ese teléfono (la familia que comparte celular).
+      await volverAAceptarMensajesDelTelefono({ huellasTelefono: huellasDelTelefono(remitenteTel), contactId: existente });
       return "✅ ¡Gracias por registrarte en *Jalisco OS*! Ya quedaste anotado para recibir avisos y mensajes. (Responde *BAJA* cuando gustes.)";
     }
 
@@ -570,7 +584,8 @@ async function ejecutarBorradorConfirmado(
       .values({
         id: contactId,
         displayName: nombre,
-        firstName: nombre.split(/\s+/)[0] || nombre,
+        // «Ma. Guadalupe Torres» → «Ma. Guadalupe», no «Ma.»; «Lic. Ana López» → «Ana».
+        firstName: nombreParaSaludo(nombre) || nombre,
         phone: tel10,
         phoneHash: huella,
         colony: typeof draft.colonia === "string" ? draft.colonia : "Por identificar",
@@ -757,20 +772,10 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
   // cola: quien pidió que no, no recibe ni la campaña que salía en una hora.
   const darDeBaja = async (fuente: "reglas" | "gemini") => {
     await limpiarSesion(conv.id);
-    if (ciudadano) {
-      await db
-        .update(schema.contacts)
-        .set({ whatsappOptOutAt: new Date(), whatsappOptIn: false })
-        .where(eq(schema.contacts.id, ciudadano.id));
-      await db.insert(schema.auditLogs).values({
-        actorUserId: null,
-        action: "whatsapp.opt_out",
-        entityType: "contact",
-        entityId: ciudadano.id,
-        afterData: { canal: "whatsapp" },
-        correlationId: crypto.randomUUID()
-      });
-    }
+    // La baja es del teléfono: quedan de baja todas sus fichas (la familia que comparte celular), cada
+    // una con su renglón en la auditoría. Antes solo la primera que se encontraba, y la siguiente campaña
+    // le volvía a escribir por las demás.
+    await darDeBajaElTelefono({ huellasTelefono: huellasVariantes, contactId: ciudadano?.id ?? null });
     await cancelarPendientesPorBaja({ contactId: ciudadano?.id ?? null, huellasTelefono: huellasVariantes });
     return responder("Listo ✅. Ya no recibirás avisos ni mensajes automáticos de Jalisco OS.", "baja", fuente, true);
   };
@@ -958,19 +963,58 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
         return responder("Cancelado 👍. No se guardó nada. Cuando quieras puedes enviarme otro mensaje.", sesionActiva.flowType);
       }
     } else if (sesionActiva.flowType === "unirme_brigada" && sesionActiva.step === "pedir_datos") {
-      const draft = JSON.parse(sesionActiva.draftEncrypted) as { hostUserId: string; hostName: string };
-      const correoMatch = textoOriginal.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
-      const correo = correoMatch?.[0]?.toLowerCase() ?? "";
-      const nombre = textoOriginal.replace(correo, "").replace(/[,;:-]/g, " ").replace(/\s+/g, " ").trim();
-      if (!correo || nombre.length < 3) {
-        return responder("Necesito tu *nombre completo* y un *correo válido* (ejemplo: *Carlos Ruiz, carlos@correo.com*). O escribe *NO* para cancelar.", "invitar_brigadista");
+      if (extraerRespuestaConfirmacion(textoOriginal) === "no") {
+        await limpiarSesion(conv.id);
+        return responder("Cancelado 👍. No se envió ninguna solicitud.", "invitar_brigadista");
       }
-      const [yaExiste] = await db
-        .select({ id: schema.userProfiles.id })
-        .from(schema.userProfiles)
-        .where(sql`lower(${schema.userProfiles.email}) = ${correo}`)
-        .limit(1);
-      if (yaExiste) {
+      const draft = JSON.parse(sesionActiva.draftEncrypted) as { hostUserId: string; hostName: string; correo?: string };
+      // El correo se quita tal como vino (con mayúsculas o no) y también «Mi nombre es…», «y mi correo
+      // es…», «gracias», el celular y los emojis: antes la cuenta quedaba con eso dentro del nombre. Si lo
+      // que queda no es un nombre con apellido, se vuelve a pedir. Quien corrige su nombre (dijo NO a la
+      // confirmación) ya dio su correo: se conserva.
+      const separado = separarNombreYCorreo(textoOriginal);
+      const correo = separado.correo || draft.correo || "";
+      const nombre = separado.nombre;
+      if (!correo || !nombreDeSolicitudValido(nombre)) {
+        return responder(
+          draft.correo
+            ? "Necesito tu *nombre completo* (nombre y apellido, sin números). O escribe *NO* para cancelar."
+            : "Necesito tu *nombre completo* (nombre y apellido) y un *correo válido* en un solo mensaje (ejemplo: *Carlos Ruiz López, carlos@correo.com*). O escribe *NO* para cancelar.",
+          "invitar_brigadista"
+        );
+      }
+      if (await correoYaUsado(correo)) {
+        await limpiarSesion(conv.id);
+        return responder("Ese correo ya tiene una cuenta o solicitud en revisión. Entra en Jalisco OS o usa otro correo.", "invitar_brigadista");
+      }
+      // Antes de crear la cuenta se confirma el nombre: así lo verá su líder y así se le saluda siempre.
+      // Va en su propio paso (no «confirmar», que es de los borradores del equipo).
+      await guardarSesion(conv.id, null, "unirme_brigada", "confirmar_nombre", {
+        hostUserId: draft.hostUserId,
+        hostName: draft.hostName,
+        nombre,
+        correo
+      });
+      return responder(`¿Tu nombre es *${nombre}*? Así lo verá quien te invitó. Contesta *SI* o *NO*.`, "invitar_brigadista");
+    } else if (sesionActiva.flowType === "unirme_brigada" && sesionActiva.step === "confirmar_nombre") {
+      const draft = JSON.parse(sesionActiva.draftEncrypted) as { hostUserId: string; hostName: string; nombre: string; correo: string };
+      const respuesta = extraerRespuestaConfirmacion(textoOriginal);
+      if (respuesta === "no") {
+        await guardarSesion(conv.id, null, "unirme_brigada", "pedir_datos", {
+          hostUserId: draft.hostUserId,
+          hostName: draft.hostName,
+          correo: draft.correo
+        });
+        return responder(
+          "De acuerdo. Escríbeme tu *nombre completo* como quieres que aparezca (nombre y apellido). O escribe *NO* para cancelar.",
+          "invitar_brigadista"
+        );
+      }
+      if (respuesta !== "si") {
+        return responder(`Contesta *SI* si tu nombre es *${draft.nombre}*, o *NO* para corregirlo.`, "invitar_brigadista");
+      }
+      // Pudo darse de alta con ese correo mientras contestaba.
+      if (await correoYaUsado(draft.correo)) {
         await limpiarSesion(conv.id);
         return responder("Ese correo ya tiene una cuenta o solicitud en revisión. Entra en Jalisco OS o usa otro correo.", "invitar_brigadista");
       }
@@ -985,14 +1029,14 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
 
       const municipioAnfitrion = (await municipioDelUsuario(draft.hostUserId)) ?? buscarMunicipio(equipo?.municipality)?.name ?? null;
       const newUserId = crypto.randomUUID();
-      const personalSlug = await generateUniquePersonalSlug(nombre);
+      const personalSlug = await generateUniquePersonalSlug(draft.nombre);
       const passwordHash = await hashPassword(crypto.randomBytes(24).toString("base64url"));
 
       await db.transaction(async (tx) => {
         await tx.insert(schema.userProfiles).values({
           id: newUserId,
-          email: correo,
-          displayName: nombre.slice(0, 120),
+          email: draft.correo,
+          displayName: draft.nombre.slice(0, 120),
           phone: tel10,
           phoneHash: huellaPrincipal,
           passwordHash,
@@ -1011,7 +1055,7 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
 
       await encolarAlertaSolicitudBrigada({
         solicitudUserId: newUserId,
-        nombreSolicitante: nombre,
+        nombreSolicitante: draft.nombre,
         anfitrionUserId: draft.hostUserId,
         equipoNombre: equipo?.name ?? null
       }).catch(() => {});
@@ -1093,7 +1137,7 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
     }
 
     if (interpretacion.intencion === "saludo") {
-      const primero = usuarioEquipo.displayName.split(/\s+/)[0] || usuarioEquipo.displayName;
+      const primero = nombreParaSaludo(usuarioEquipo.displayName) || usuarioEquipo.displayName;
       return responder(
         `¡Hola, *${primero}*! 👋 Listo para trabajar.\nPuedes mandarme un alta de ciudadano, una incidencia (con foto o GPS), una petición, */agenda*, */invitar* o */ayuda*.`,
         "saludo",
@@ -1104,7 +1148,7 @@ export async function procesarMensajeEntranteWhatsapp(entrada: MensajeEntranteWh
     if (interpretacion.intencion === "consultar_agenda") {
       const rec = await recordatoriosDe(alcance);
       if (rec.totalVencidas === 0 && rec.totalProximas === 0) {
-        return responder(`📅 *Tu Agenda está al día*, ${usuarioEquipo.displayName.split(/\s+/)[0]}. No tienes actividades vencidas ni en las próximas 24 h.\n${urlBaseDeLaApp()}/equipo`, "consultar_agenda", interpretacion.fuente);
+        return responder(`📅 *Tu Agenda está al día*, ${nombreParaSaludo(usuarioEquipo.displayName)}. No tienes actividades vencidas ni en las próximas 24 h.\n${urlBaseDeLaApp()}/equipo`, "consultar_agenda", interpretacion.fuente);
       }
       const lineas = [`📅 *Resumen de tu Agenda*`, `• Vencidas: *${rec.totalVencidas}*`, `• Próximas 24 h: *${rec.totalProximas}*`];
       for (const a of [...rec.vencidas.slice(0, 3), ...rec.proximas.slice(0, 3)]) {
