@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, desc, eq, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 
 import type { ActorContext } from "@tonala/shared/auth";
 import { decryptData, esValorCifrado, huellaDeTelefono, schema } from "@tonala/shared/database";
@@ -14,16 +14,30 @@ import { resolveUserNetworkScope, type UserNetworkScope } from "@/lib/network-hi
 import { checkRateLimit } from "@/lib/rate-limit";
 import { recordatoriosDe } from "@/lib/recordatorios";
 import {
+  coloniaParaMensaje,
+  esAnioBisiesto,
   esCumpleanosHoy,
   estaEnHorarioPermitido,
+  fechaConmemorativaValida,
   fechaEnJalisco,
+  HORA_MAXIMA_DE_ENVIO,
+  HORA_MINIMA_DE_ENVIO,
+  horaDeEnvioValida,
+  municipioParaMensaje,
+  nombreParaSaludo,
   normalizarPreferenciasAlerta,
   REGLAS_POR_OMISION,
   renderizarPlantilla,
+  resumenDeAgenda,
+  resumenDeStock,
+  revisarMarcadores,
   siguienteMomentoPermitido,
   telefonoNacional10,
+  TOPE_DE_CAMPANA,
+  variantesDeTelefono,
   type PreferenciasAlertas,
-  type ProveedorWhatsapp
+  type ProveedorWhatsapp,
+  type TipoDeMensaje
 } from "@/lib/whatsapp-dominio";
 
 const wa = schema.whatsappAccounts;
@@ -77,13 +91,37 @@ async function auditar(
 // 1. Cuentas de conexión WhatsApp (Baileys QR / Meta / Mock)
 // -----------------------------------------------------------------------------
 
+function limiteDiarioPorOmision(): number {
+  return Math.max(10, Math.min(50_000, Number(process.env.WHATSAPP_DAILY_LIMIT || "150") || 150));
+}
+
+// El último tope diario leído de la cuenta. Va en `globalThis`, como el cliente de la base, para que lo
+// compartan todas las rutas y pantallas del mismo proceso.
+const memoriaDelLimite = globalThis as { __waLimiteDiario?: number | undefined };
+
+/**
+ * Cuántos mensajes automáticos (prioridad 3 a 5: campañas, cumpleaños, avisos) manda la línea por día:
+ * el mismo tope que respeta el worker (`whatsapp_accounts.daily_limit`). Es el último valor leído de la
+ * cuenta; se refresca cada vez que se lee (listar campañas, vista previa, aprobar) y cuando el maestro lo
+ * cambia. Antes de la primera lectura, el de `WHATSAPP_DAILY_LIMIT`.
+ */
+export function limiteDiarioWhatsapp(): number {
+  return memoriaDelLimite.__waLimiteDiario ?? limiteDiarioPorOmision();
+}
+
 export async function asegurarCuentaPrincipalWhatsapp() {
+  const cuenta = await leerOCrearCuentaPrincipal();
+  memoriaDelLimite.__waLimiteDiario = cuenta.dailyLimit;
+  return cuenta;
+}
+
+async function leerOCrearCuentaPrincipal() {
   const db = getDatabaseClient();
   const proveedorEnv = process.env.WHATSAPP_PROVIDER?.trim();
   const proveedorEsperado: ProveedorWhatsapp | null =
     proveedorEnv === "baileys" || proveedorEnv === "meta" || proveedorEnv === "mock" ? proveedorEnv : null;
   const provider: ProveedorWhatsapp = proveedorEsperado ?? "baileys";
-  const dailyLimit = Math.max(10, Math.min(50_000, Number(process.env.WHATSAPP_DAILY_LIMIT || "150") || 150));
+  const dailyLimit = limiteDiarioPorOmision();
 
   const [existente] = await db.select().from(wa).orderBy(wa.createdAt).limit(1);
   if (existente) {
@@ -231,6 +269,7 @@ export async function ordenarComandoCuentaWhatsapp(
   }
 
   await db.update(wa).set(cambios).where(eq(wa.id, cuenta.id));
+  if (cambios.dailyLimit !== undefined) memoriaDelLimite.__waLimiteDiario = cambios.dailyLimit;
   await auditar(actor, "whatsapp.account_command", "whatsapp_account", cuenta.id, {
     command: datos.command ?? null,
     dailyLimit: datos.dailyLimit ?? cuenta.dailyLimit
@@ -241,6 +280,40 @@ export async function ordenarComandoCuentaWhatsapp(
 // -----------------------------------------------------------------------------
 // 2. Cola saliente confiable (idempotente, cifrada y con respeto a bajas)
 // -----------------------------------------------------------------------------
+
+/** Por qué se cancela lo que quedaba en la cola. Reanudar o corregir una campaña solo toca lo de la pausa. */
+export const MOTIVO_BAJA_DEL_TELEFONO = "El destinatario pidió la baja.";
+export const MOTIVO_PAUSA_DE_CAMPANA = "La campaña se pausó.";
+export const MOTIVO_CAMPANA_CANCELADA = "La campaña se canceló.";
+
+/**
+ * Las huellas de un teléfono en todas las formas en que pudo guardarse en `contacts.phone_hash`
+ * (10 dígitos, con 52 o con 521). Una familia que comparte celular tiene varias fichas con la misma.
+ */
+export function huellasDelTelefono(telefono: string | null | undefined): string[] {
+  return [...new Set(variantesDeTelefono(telefono).map((v) => huellaDeTelefono(v)).filter((h): h is string => Boolean(h)))];
+}
+
+/** ¿Alguna ficha con ese teléfono pidió la baja? La baja es del teléfono, no de una sola ficha. */
+async function telefonoConBaja(huellas: readonly string[]): Promise<boolean> {
+  if (!huellas.length) return false;
+  const [ficha] = await getDatabaseClient()
+    .select({ id: schema.contacts.id })
+    .from(schema.contacts)
+    .where(and(inArray(schema.contacts.phoneHash, [...huellas]), isNotNull(schema.contacts.whatsappOptOutAt)))
+    .limit(1);
+  return Boolean(ficha);
+}
+
+/**
+ * Condición SQL: ninguna ficha con el mismo teléfono que esta pidió la baja (para consultas sobre
+ * `contacts` sin alias). Compara la huella tal como se guardó; las otras formas del número las revisan
+ * `encolarMensajeWhatsapp` y el worker antes de mandar.
+ */
+const sinBajaEnElMismoTelefono = sql`NOT EXISTS (
+  SELECT 1 FROM contacts baja
+  WHERE baja.phone_hash = contacts.phone_hash AND baja.whatsapp_opt_out_at IS NOT NULL
+)`;
 
 export async function encolarMensajeWhatsapp(entrada: {
   telefono: string;
@@ -262,7 +335,9 @@ export async function encolarMensajeWhatsapp(entrada: {
   if (!telLimpio || !huella) return { encolado: false, queueId: null };
 
   const db = getDatabaseClient();
-  // Regla inviolable: si el ciudadano pidió baja, nunca se le vuelven a enviar avisos ni campañas.
+  // Regla inviolable: si el ciudadano pidió baja, nunca se le vuelven a enviar avisos ni campañas. La
+  // baja es del teléfono: si otra ficha con el mismo número (la familia que comparte celular) la pidió,
+  // tampoco se le escribe.
   if (entrada.contactId && !entrada.ignorarOptOut) {
     const [contacto] = await db
       .select({ baja: schema.contacts.whatsappOptOutAt, status: schema.contacts.status })
@@ -270,6 +345,9 @@ export async function encolarMensajeWhatsapp(entrada: {
       .where(eq(schema.contacts.id, entrada.contactId))
       .limit(1);
     if (!contacto || contacto.status !== "active" || contacto.baja) {
+      return { encolado: false, queueId: null };
+    }
+    if (await telefonoConBaja(huellasDelTelefono(telLimpio))) {
       return { encolado: false, queueId: null };
     }
   }
@@ -715,7 +793,9 @@ export async function obtenerHiloWhatsapp(actor: ActorContext, alcance: UserNetw
       status: convs.status,
       aiPaused: convs.aiPaused,
       lastMessageAt: convs.lastMessageAt,
+      phoneEncrypted: convs.phoneEncrypted,
       contactName: schema.contacts.displayName,
+      contactPhone: schema.contacts.phone,
       contactOptOut: schema.contacts.whatsappOptOutAt,
       userName: schema.userProfiles.displayName
     })
@@ -755,6 +835,11 @@ export async function obtenerHiloWhatsapp(actor: ActorContext, alcance: UserNetw
     .orderBy(msgs.createdAt)
     .limit(120);
 
+  // La baja es del teléfono: si otra ficha con ese número la pidió, aquí también se dice.
+  const dioBaja =
+    Boolean(conv.contactOptOut) ||
+    (Boolean(conv.contactId) && (await telefonoConBaja(huellasDelTelefono(conv.phoneEncrypted || conv.contactPhone))));
+
   return {
     ok: true as const,
     conversacion: {
@@ -763,7 +848,7 @@ export async function obtenerHiloWhatsapp(actor: ActorContext, alcance: UserNetw
       tipo: conv.userProfileId ? "equipo" : conv.contactId ? "ciudadano" : "desconocido",
       contactId: conv.contactId,
       userProfileId: conv.userProfileId,
-      dioBaja: Boolean(conv.contactOptOut),
+      dioBaja,
       aiPaused: conv.aiPaused,
       lastMessageAt: conv.lastMessageAt.toISOString()
     },
@@ -795,6 +880,35 @@ export async function enviarMensajeManualWhatsapp(
   if (!texto || texto.length > 2000) return fallo(400, "mensaje_invalido", "Escribe un mensaje de 1 a 2,000 caracteres.");
 
   const db = getDatabaseClient();
+  const clave = entrada.clientRequestId ? `manual:${entrada.clientRequestId}` : null;
+  // Reenviar con la misma clave (se cayó la señal) responde lo mismo y no repite el mensaje.
+  if (clave) {
+    const [yaEnCola] = await db
+      .select({ conversationId: queue.conversationId, createdAt: queue.createdAt })
+      .from(queue)
+      .where(eq(queue.idempotencyKey, clave))
+      .limit(1);
+    if (yaEnCola) {
+      const [suyo] = yaEnCola.conversationId
+        ? await db
+            .select({ id: msgs.id })
+            .from(msgs)
+            .where(
+              and(
+                eq(msgs.conversationId, yaEnCola.conversationId),
+                eq(msgs.direction, "outbound"),
+                eq(msgs.sentByUserId, actor.actorId),
+                lte(msgs.createdAt, yaEnCola.createdAt)
+              )
+            )
+            .orderBy(desc(msgs.createdAt))
+            .limit(1)
+        : [];
+      if (!suyo || !yaEnCola.conversationId) return fallo(409, "solicitud_repetida", "Ese envío ya se usó.");
+      return { ok: true, messageId: suyo.id, conversationId: yaEnCola.conversationId };
+    }
+  }
+  const bajaDelTelefono = fallo(409, "contacto_dio_baja", "Este teléfono pidió no recibir mensajes por WhatsApp.");
   let convId = entrada.conversationId;
   let telefonoDestino: string | null = null;
   let contactId: string | null = null;
@@ -820,6 +934,8 @@ export async function enviarMensajeManualWhatsapp(
     if (conv.contactOptOut) return fallo(409, "contacto_dio_baja", "Este ciudadano pidió no recibir mensajes por WhatsApp.");
     contactId = conv.contactId;
     telefonoDestino = conv.phoneEncrypted || conv.contactPhone || conv.userPhone || null;
+    // La baja es del teléfono: si otra ficha con ese número la pidió, tampoco se le escribe a esta.
+    if (contactId && (await telefonoConBaja(huellasDelTelefono(telefonoDestino)))) return bajaDelTelefono;
   } else if (entrada.contactId) {
     if (!esUuid(entrada.contactId)) return fallo(404, "not_found", "Ciudadano no encontrado.");
     if (!(await veCiudadano(alcance, entrada.contactId))) {
@@ -840,6 +956,8 @@ export async function enviarMensajeManualWhatsapp(
       return fallo(400, "sin_telefono", "Este ciudadano no tiene un teléfono válido registrado.");
     }
     if (c.optOut) return fallo(409, "contacto_dio_baja", "Este ciudadano pidió no recibir mensajes por WhatsApp.");
+    // Antes de crear la conversación: la abuela registrada con el celular de la mamá que pidió BAJA.
+    if (await telefonoConBaja(huellasDelTelefono(c.phone))) return bajaDelTelefono;
     contactId = c.id;
     telefonoDestino = c.phone;
     const tel10 = telefonoNacional10(c.phone);
@@ -875,7 +993,10 @@ export async function enviarMensajeManualWhatsapp(
     return fallo(400, "destino_requerido", "Indica a qué conversación o ciudadano enviar el mensaje.");
   }
 
-  if (!telefonoDestino) return fallo(400, "sin_telefono", "No hay un teléfono válido en esta conversación.");
+  // Con un teléfono que no sirve no se encola nada: el mensaje se quedaría «en cola» para siempre.
+  if (!telefonoDestino || esValorCifrado(telefonoDestino) || !telefonoNacional10(telefonoDestino)) {
+    return fallo(400, "sin_telefono", "No hay un teléfono válido en esta conversación.");
+  }
 
   const pausaHasta = new Date(Date.now() + 24 * 60 * 60 * 1000);
   const [msg] = await db
@@ -896,11 +1017,10 @@ export async function enviarMensajeManualWhatsapp(
     .set({ lastMessageAt: new Date(), aiPaused: true, aiPausedUntil: pausaHasta })
     .where(eq(convs.id, convId));
 
-  const clave = entrada.clientRequestId ? `manual:${entrada.clientRequestId}` : `manual:${msg!.id}`;
   await encolarMensajeWhatsapp({
     telefono: telefonoDestino,
     mensaje: texto,
-    idempotencyKey: clave,
+    idempotencyKey: clave ?? `manual:${msg!.id}`,
     priority: 2,
     conversationId: convId,
     contactId
@@ -950,20 +1070,54 @@ export type FiltrosSegmentoCampana = {
   seccion?: number | undefined;
 };
 
-async function contactosDeSegmento(
+export type TipoDeCampana = "difusion" | "conmemorativo" | "cumpleanos" | "alerta";
+
+/** Lo que hace falta de un ciudadano para armar su mensaje (campañas, cumpleaños y fechas conmemorativas). */
+type CiudadanoParaMensaje = {
+  displayName: string;
+  firstName: string | null;
+  colony: string | null;
+  municipalityName: string | null;
+  municipalityKind: string | null;
+};
+
+/**
+ * Las variables del mensaje de un ciudadano. {{nombre}} es su nombre de pila tal como se registró; si no
+ * lo tiene, o es una abreviatura o un título con punto («Ma.», «J.», «Lic.»), el nombre para saludar que
+ * sale de su nombre completo («MA. DEL CARMEN», «J. Jesús», «Ana»), o «vecino». {{colonia}} y
+ * {{municipio}} salen vacíos si son un relleno («Por identificar», «General (estatal)») o si no se
+ * pudieron descifrar: nunca sale algo cifrado.
+ */
+function variablesDeCiudadano(c: CiudadanoParaMensaje): Record<string, string> {
+  const pila = c.firstName && !esValorCifrado(c.firstName) ? c.firstName.trim() : "";
+  const saludo = pila && !/\.$/.test(pila) ? pila : nombreParaSaludo(c.displayName) || pila.replace(/\.+$/, "");
+  return {
+    nombre: saludo || "vecino",
+    nombre_completo: c.displayName,
+    municipio: municipioParaMensaje(c.municipalityName, c.municipalityKind),
+    colonia: coloniaParaMensaje(c.colony && !esValorCifrado(c.colony) ? c.colony : "")
+  };
+}
+
+/** Las campañas que alcanza quien pregunta: el maestro, todas; la administración municipal, las de su municipio. */
+function campanasDelAlcance(alcance: UserNetworkScope): SQL | undefined {
+  if (alcance.isMaster) return undefined;
+  return alcance.adminMunicipalityId ? eq(campaigns.municipalityId, alcance.adminMunicipalityId) : sql`false`;
+}
+
+/** Las condiciones del segmento, o `null` si quien pregunta no le puede escribir a nadie. */
+function condicionesDeSegmento(
   alcance: UserNetworkScope,
   filtros: FiltrosSegmentoCampana,
-  /** Municipio de la campaña: cuando lo tiene, nunca sale de él, aunque la apruebe el maestro. */
   municipioDeLaCampana?: string | null
-) {
-  if (!alcance.isAdmin) return [];
-  const db = getDatabaseClient();
+): SQL[] | null {
+  if (!alcance.isAdmin) return null;
   const c = schema.contacts;
-  const condiciones: SQL[] = [eq(c.status, "active"), isNotNull(c.phone), isNull(c.whatsappOptOutAt)];
+  const condiciones: SQL[] = [eq(c.status, "active"), isNotNull(c.phone), isNull(c.whatsappOptOutAt), sinBajaEnElMismoTelefono];
   if (municipioDeLaCampana) condiciones.push(eq(c.municipalityId, municipioDeLaCampana));
 
   if (!alcance.isMaster) {
-    if (!alcance.adminMunicipalityId) return [];
+    if (!alcance.adminMunicipalityId) return null;
     condiciones.push(eq(c.municipalityId, alcance.adminMunicipalityId));
   } else if (filtros.municipio) {
     const muni = buscarMunicipio(filtros.municipio)?.name;
@@ -984,28 +1138,117 @@ async function contactosDeSegmento(
     // Todas las secciones con ese número (no «la primera que salga»): el municipio ya lo acota arriba.
     condiciones.push(sql`${c.sectionId} IN (SELECT id FROM electoral_sections WHERE section_num = ${filtros.seccion})`);
   }
+  return condiciones;
+}
 
-  const filas = await db
+async function contactosDeSegmento(
+  alcance: UserNetworkScope,
+  filtros: FiltrosSegmentoCampana,
+  /** Municipio de la campaña: cuando lo tiene, nunca sale de él, aunque la apruebe el maestro. */
+  municipioDeLaCampana?: string | null
+) {
+  const condiciones = condicionesDeSegmento(alcance, filtros, municipioDeLaCampana);
+  if (!condiciones) return [];
+  const c = schema.contacts;
+  const filas = await getDatabaseClient()
     .select({
       id: c.id,
       displayName: c.displayName,
       firstName: c.firstName,
       phone: c.phone,
       colony: c.colony,
-      municipalityName: schema.municipalities.name
+      municipalityName: schema.municipalities.name,
+      municipalityKind: schema.municipalities.kind
     })
     .from(c)
     .leftJoin(schema.municipalities, eq(c.municipalityId, schema.municipalities.id))
     .where(and(...condiciones))
-    .limit(5000);
+    // Siempre en el mismo orden: la vista previa y la aprobación toman a las mismas personas.
+    .orderBy(c.id)
+    .limit(TOPE_DE_CAMPANA);
 
   return filas.filter((f) => f.phone && !esValorCifrado(f.phone) && Boolean(telefonoNacional10(f.phone)));
 }
 
-export async function previsualizarSegmentoCampana(alcance: UserNetworkScope, filtros: FiltrosSegmentoCampana) {
+/** Cuántos ciudadanos caen en el segmento, sin el tope por campaña. */
+async function contarSegmento(
+  alcance: UserNetworkScope,
+  filtros: FiltrosSegmentoCampana,
+  municipioDeLaCampana?: string | null
+): Promise<number> {
+  const condiciones = condicionesDeSegmento(alcance, filtros, municipioDeLaCampana);
+  if (!condiciones) return 0;
+  const [fila] = await getDatabaseClient()
+    .select({ total: sql<number>`count(*)::int` })
+    .from(schema.contacts)
+    .where(and(...condiciones));
+  return fila?.total ?? 0;
+}
+
+/** Lee el tope diario de la cuenta (el que respeta el worker) y lo deja a la mano de `limiteDiarioWhatsapp`. */
+async function refrescarLimiteDiario(): Promise<number> {
+  const [cuenta] = await getDatabaseClient().select({ dailyLimit: wa.dailyLimit }).from(wa).orderBy(wa.createdAt).limit(1);
+  if (cuenta) memoriaDelLimite.__waLimiteDiario = cuenta.dailyLimit;
+  return limiteDiarioWhatsapp();
+}
+
+/**
+ * A cuántos les llegaría la campaña. `totalElegibles` es a cuántos se les manda de verdad (con el tope de
+ * `TOPE_DE_CAMPANA`); `totalSinTope`, cuántos caen en el segmento; `limiteDiario`, cuántos mensajes
+ * automáticos manda la línea por día, para decir cuánto tardará; `sinColonia` y `sinMunicipio`, a cuántos
+ * les llegaría vacío ese dato (con la misma cuenta que al enviar). Con `campaignId`, cuenta a quien de
+ * verdad mandaría «Aprobar y enviar» (sus filtros y su municipio guardados), no a los filtros de la pantalla.
+ */
+export async function previsualizarSegmentoCampana(
+  alcance: UserNetworkScope,
+  filtrosDeLaPantalla: FiltrosSegmentoCampana,
+  campaignId?: string
+) {
   if (!alcance.isAdmin) return fallo(403, "forbidden", "Solo administración puede crear campañas de WhatsApp.");
-  const destinatarios = await contactosDeSegmento(alcance, filtros);
-  return { ok: true as const, totalElegibles: destinatarios.length };
+  let filtros = filtrosDeLaPantalla;
+  let municipioDeLaCampana: string | null = null;
+  if (campaignId !== undefined) {
+    if (!esUuid(campaignId)) return fallo(404, "not_found", "Campaña no encontrada.");
+    const [camp] = await getDatabaseClient()
+      .select({ segmentFilters: campaigns.segmentFilters, municipalityId: campaigns.municipalityId })
+      .from(campaigns)
+      .where(and(eq(campaigns.id, campaignId), campanasDelAlcance(alcance)))
+      .limit(1);
+    if (!camp) return fallo(404, "not_found", "Campaña no encontrada.");
+    filtros = camp.segmentFilters ?? {};
+    municipioDeLaCampana = camp.municipalityId;
+  }
+  const [destinatarios, conteo, limiteDiario] = await Promise.all([
+    contactosDeSegmento(alcance, filtros, municipioDeLaCampana),
+    contarSegmento(alcance, filtros, municipioDeLaCampana),
+    refrescarLimiteDiario()
+  ]);
+  // Hasta el tope se cuenta uno por uno (sin teléfonos ilegibles); arriba del tope, el conteo de la base.
+  const totalSinTope = conteo > TOPE_DE_CAMPANA ? conteo : destinatarios.length;
+  let sinColonia = 0;
+  let sinMunicipio = 0;
+  for (const d of destinatarios) {
+    const v = variablesDeCiudadano(d);
+    if (!v.colonia) sinColonia++;
+    if (!v.municipio) sinMunicipio++;
+  }
+  return {
+    ok: true as const,
+    totalElegibles: destinatarios.length,
+    totalSinTope,
+    tope: TOPE_DE_CAMPANA,
+    limiteDiario,
+    sinColonia,
+    sinMunicipio
+  };
+}
+
+function revisarTextoDeCampana(messageTemplate: string): FalloWhatsapp | null {
+  if (!messageTemplate || messageTemplate.length > 1800) {
+    return fallo(400, "mensaje_invalido", "Escribe el mensaje de la campaña (hasta 1,800 caracteres).");
+  }
+  const revision = revisarMarcadores(messageTemplate, "campana");
+  return revision.ok ? null : fallo(400, "marcador_invalido", revision.error);
 }
 
 export async function crearCampanaWhatsapp(
@@ -1013,19 +1256,24 @@ export async function crearCampanaWhatsapp(
   alcance: UserNetworkScope,
   datos: {
     name: string;
-    kind: "difusion" | "conmemorativo" | "cumpleanos" | "alerta";
+    /** Ya no se pide en la pantalla: no cambia cuándo ni cómo sale. Sin él, «difusion». */
+    kind?: TipoDeCampana | undefined;
     messageTemplate: string;
     segmentFilters: FiltrosSegmentoCampana;
     clientRequestId?: string | undefined;
   }
 ) {
   if (!alcance.isAdmin) return fallo(403, "forbidden", "Solo administración puede crear campañas.");
+  // Sin municipio, una campaña quedaría «estatal» sin que nadie lo decidiera.
+  if (!alcance.isMaster && !alcance.adminMunicipalityId) {
+    return fallo(403, "sin_municipio", "Todavía no tienes un municipio asignado. Pide al administrador maestro que te lo asigne para mandar campañas.");
+  }
   const name = datos.name.trim();
   const messageTemplate = datos.messageTemplate.trim();
+  const kind: TipoDeCampana = datos.kind ?? "difusion";
   if (!name || name.length > 120) return fallo(400, "nombre_invalido", "Escribe un nombre para la campaña (hasta 120 caracteres).");
-  if (!messageTemplate || messageTemplate.length > 1800) {
-    return fallo(400, "mensaje_invalido", "Escribe el mensaje de la campaña (hasta 1,800 caracteres).");
-  }
+  const textoMalo = revisarTextoDeCampana(messageTemplate);
+  if (textoMalo) return textoMalo;
 
   const db = getDatabaseClient();
   const buscar = async (clave: string) =>
@@ -1060,7 +1308,7 @@ export async function crearCampanaWhatsapp(
         .insert(campaigns)
         .values({
           name,
-          kind: datos.kind,
+          kind,
           municipalityId,
           messageTemplate,
           segmentFilters: datos.segmentFilters,
@@ -1071,7 +1319,7 @@ export async function crearCampanaWhatsapp(
         })
         .returning({ id: campaigns.id, createdByUserId: campaigns.createdByUserId });
       await auditar(actor, "whatsapp.campaign_create", "whatsapp_campaign", creada!.id, {
-        kind: datos.kind,
+        kind,
         totalTargeted: destinatarios.length
       });
       return creada!;
@@ -1082,25 +1330,58 @@ export async function crearCampanaWhatsapp(
   return { ok: true as const, campaignId: r.fila.id, totalTargeted: destinatarios.length, repetida: r.repetida };
 }
 
+/**
+ * Filas de la cola que canceló la pausa de su campaña: no las de una baja, ni las de una ficha dada de
+ * baja, ni las de una campaña cancelada (cada una deja su motivo en `last_error`). Las que se pausaron
+ * antes de que existiera el motivo no tienen ninguno.
+ */
+const canceladasPorLaPausa = sql`whatsapp_outbound_queue.status = 'cancelled'
+  AND (whatsapp_outbound_queue.last_error IS NULL OR whatsapp_outbound_queue.last_error = ${MOTIVO_PAUSA_DE_CAMPANA})`;
+
+/** Y que todavía pueden salir: la ficha sigue activa y nadie con ese teléfono pidió la baja. */
+const todaviaPuedenSalir = sql`(whatsapp_outbound_queue.contact_id IS NULL OR EXISTS (
+    SELECT 1 FROM contacts ficha
+    WHERE ficha.id = whatsapp_outbound_queue.contact_id AND ficha.status = 'active' AND ficha.whatsapp_opt_out_at IS NULL
+  ))
+  AND NOT EXISTS (
+    SELECT 1 FROM contacts baja
+    WHERE baja.phone_hash = whatsapp_outbound_queue.recipient_phone_hash AND baja.whatsapp_opt_out_at IS NOT NULL
+  )`;
+
 export async function aprobarYEncolarCampana(actor: ActorContext, alcance: UserNetworkScope, campaignId: string) {
   if (!alcance.isAdmin) return fallo(403, "forbidden", "Solo administración puede aprobar campañas.");
   if (!esUuid(campaignId)) return fallo(404, "not_found", "Campaña no encontrada.");
 
   const db = getDatabaseClient();
-  const [camp] = await db
+  const [leida] = await db
     .select()
     .from(campaigns)
+    .where(and(eq(campaigns.id, campaignId), campanasDelAlcance(alcance)))
+    .limit(1);
+  if (!leida) return fallo(404, "not_found", "Campaña no encontrada.");
+  const yaCambio = fallo(409, "estado_invalido", "Esta campaña ya está en envío o finalizada, o alguien la cambió. Revisa la lista.");
+  if (leida.status !== "borrador" && leida.status !== "pausada") return yaCambio;
+  // Lo guardado antes de que se revisaran los marcadores puede traer «{nombre}»: no sale así.
+  const textoMalo = revisarTextoDeCampana(leida.messageTemplate);
+  if (textoMalo) return textoMalo;
+
+  // Se aparta la campaña ANTES de encolar: mientras se arman los mensajes ya está «enviando», así nadie
+  // la corrige ni la aprueba otra vez a medias (el texto que sale es el que se aprobó). Solo pasa si sigue
+  // en el estado y con el texto que se leyó; si alguien la cambió mientras tanto, 409.
+  const [camp] = await db
+    .update(campaigns)
+    .set({ status: "enviando", approvedByUserId: actor.actorId, approvedAt: new Date(), updatedAt: new Date() })
     .where(
       and(
-        eq(campaigns.id, campaignId),
-        alcance.isMaster ? undefined : alcance.adminMunicipalityId ? eq(campaigns.municipalityId, alcance.adminMunicipalityId) : sql`false`
+        eq(campaigns.id, leida.id),
+        eq(campaigns.status, leida.status),
+        eq(campaigns.messageTemplate, leida.messageTemplate),
+        campanasDelAlcance(alcance)
       )
     )
-    .limit(1);
-  if (!camp) return fallo(404, "not_found", "Campaña no encontrada.");
-  if (camp.status !== "borrador" && camp.status !== "pausada") {
-    return fallo(409, "estado_invalido", "Esta campaña ya está en envío o finalizada.");
-  }
+    .returning();
+  if (!camp) return yaCambio;
+  const estadoAnterior = leida.status;
 
   const filtros = (camp.segmentFilters ?? {}) as FiltrosSegmentoCampana;
   const destinatarios = await contactosDeSegmento(alcance, filtros, camp.municipalityId);
@@ -1110,24 +1391,18 @@ export async function aprobarYEncolarCampana(actor: ActorContext, alcance: UserN
 
   let encolados = 0;
   // Reanudar una campaña pausada: lo que se canceló al pausar vuelve a la cola (la clave de cada
-  // destinatario ya existe, así que encolar de nuevo no hacía nada y la daba por «completada»).
-  if (camp.status === "pausada") {
+  // destinatario ya existe, así que encolar de nuevo no hacía nada y la daba por «completada»). Lo que
+  // se canceló por una baja (BAJA o ficha dada de baja) no vuelve.
+  if (estadoAnterior === "pausada") {
     const reanudadas = await db
-      .update(schema.whatsappOutboundQueue)
-      .set({ status: "pending", scheduledFor: saleA, nextAttemptAt: null, lockedAt: null, lockedBy: null })
-      .where(and(eq(schema.whatsappOutboundQueue.campaignId, camp.id), eq(schema.whatsappOutboundQueue.status, "cancelled")))
-      .returning({ id: schema.whatsappOutboundQueue.id });
+      .update(queue)
+      .set({ status: "pending", scheduledFor: saleA, nextAttemptAt: null, lockedAt: null, lockedBy: null, lastError: null })
+      .where(and(eq(queue.campaignId, camp.id), canceladasPorLaPausa, todaviaPuedenSalir))
+      .returning({ id: queue.id });
     encolados += reanudadas.length;
   }
   for (const d of destinatarios) {
-    const primerNombre = (d.firstName && !esValorCifrado(d.firstName) ? d.firstName : d.displayName.split(/\s+/)[0]) || "vecino";
-    const colonia = d.colony && !esValorCifrado(d.colony) ? d.colony : "";
-    const texto = renderizarPlantilla(camp.messageTemplate, {
-      nombre: primerNombre,
-      nombre_completo: d.displayName,
-      municipio: d.municipalityName ?? "",
-      colonia
-    });
+    const texto = renderizarPlantilla(camp.messageTemplate, variablesDeCiudadano(d));
 
     const { encolado, queueId } = await encolarMensajeWhatsapp({
       telefono: d.phone!,
@@ -1155,16 +1430,29 @@ export async function aprobarYEncolarCampana(actor: ActorContext, alcance: UserN
     }
   }
 
-  await db
+  // Al terminar: «enviando» si queda algo por salir; si no, «completada» (el envío pudo cerrarla a medias,
+  // o pudo salir todo mientras se encolaba). Si alguien la pausó o canceló mientras se encolaba, se respeta
+  // y lo que se encoló después de eso tampoco sale.
+  const [cerrada] = await db
     .update(campaigns)
     .set({
-      status: encolados > 0 ? "enviando" : "completada",
+      status: sql`CASE WHEN EXISTS (
+        SELECT 1 FROM whatsapp_outbound_queue q WHERE q.campaign_id = ${camp.id} AND q.status IN ('pending', 'processing')
+      ) THEN 'enviando' ELSE 'completada' END`,
       totalTargeted: destinatarios.length,
-      approvedByUserId: actor.actorId,
-      approvedAt: new Date(),
       updatedAt: new Date()
     })
-    .where(eq(campaigns.id, camp.id));
+    .where(and(eq(campaigns.id, camp.id), inArray(campaigns.status, ["enviando", "completada"])))
+    .returning({ status: campaigns.status });
+  if (!cerrada) {
+    const [ahora] = await db.select({ status: campaigns.status }).from(campaigns).where(eq(campaigns.id, camp.id)).limit(1);
+    if (ahora?.status === "pausada" || ahora?.status === "cancelada") {
+      await db
+        .update(queue)
+        .set({ status: "cancelled", lastError: ahora.status === "pausada" ? MOTIVO_PAUSA_DE_CAMPANA : MOTIVO_CAMPANA_CANCELADA })
+        .where(and(eq(queue.campaignId, camp.id), eq(queue.status, "pending")));
+    }
+  }
 
   await auditar(actor, "whatsapp.campaign_approve", "whatsapp_campaign", camp.id, {
     totalTargeted: destinatarios.length,
@@ -1172,6 +1460,108 @@ export async function aprobarYEncolarCampana(actor: ActorContext, alcance: UserN
   });
 
   return { ok: true as const, encolados, totalTargeted: destinatarios.length };
+}
+
+/**
+ * Corrige el nombre o el texto de una campaña en borrador o pausada. En una pausada, lo que la pausa dejó
+ * en la cola se vuelve a armar con el texto nuevo, en su mismo lugar; lo que ya salió no cambia.
+ */
+export async function editarCampanaWhatsapp(
+  actor: ActorContext,
+  alcance: UserNetworkScope,
+  campaignId: string,
+  cambios: { name?: string | undefined; messageTemplate?: string | undefined }
+) {
+  if (!alcance.isAdmin) return fallo(403, "forbidden", "Solo administración puede corregir campañas.");
+  if (!esUuid(campaignId)) return fallo(404, "not_found", "Campaña no encontrada.");
+
+  const db = getDatabaseClient();
+  const [camp] = await db
+    .select({ id: campaigns.id, name: campaigns.name, messageTemplate: campaigns.messageTemplate, status: campaigns.status })
+    .from(campaigns)
+    .where(and(eq(campaigns.id, campaignId), campanasDelAlcance(alcance)))
+    .limit(1);
+  if (!camp) return fallo(404, "not_found", "Campaña no encontrada.");
+  const yaNoSeCorrige = fallo(
+    409,
+    "estado",
+    "Esta campaña ya no se puede corregir: solo se cambia mientras está en borrador o pausada. Lo que ya salió no cambia."
+  );
+  if (camp.status !== "borrador" && camp.status !== "pausada") return yaNoSeCorrige;
+
+  const name = cambios.name?.trim();
+  const messageTemplate = cambios.messageTemplate?.trim();
+  if (name === undefined && messageTemplate === undefined) {
+    return fallo(400, "sin_cambios", "Escribe el nombre o el mensaje que quieres cambiar.");
+  }
+  if (name !== undefined && (!name || name.length > 120)) {
+    return fallo(400, "nombre_invalido", "Escribe un nombre para la campaña (hasta 120 caracteres).");
+  }
+  if (messageTemplate !== undefined) {
+    const textoMalo = revisarTextoDeCampana(messageTemplate);
+    if (textoMalo) return textoMalo;
+  }
+
+  const set: Partial<typeof campaigns.$inferInsert> = { updatedAt: new Date() };
+  const campos: string[] = [];
+  if (name !== undefined && name !== camp.name) {
+    set.name = name;
+    campos.push("name");
+  }
+  if (messageTemplate !== undefined && messageTemplate !== camp.messageTemplate) {
+    set.messageTemplate = messageTemplate;
+    campos.push("messageTemplate");
+  }
+  if (!campos.length) return { ok: true as const, campaignId: camp.id, campos, reescritas: 0 };
+
+  const resultado = await db.transaction(async (tx) => {
+    // El estado se vuelve a revisar aquí: si alguien la aprobó mientras tanto, no se toca.
+    const [actualizada] = await tx
+      .update(campaigns)
+      .set(set)
+      .where(and(eq(campaigns.id, camp.id), inArray(campaigns.status, ["borrador", "pausada"])))
+      .returning({ status: campaigns.status });
+    if (!actualizada) return null;
+
+    let reescritas = 0;
+    const textoNuevo = set.messageTemplate;
+    if (actualizada.status === "pausada" && textoNuevo) {
+      const filas = await tx
+        .select({
+          id: queue.id,
+          displayName: schema.contacts.displayName,
+          firstName: schema.contacts.firstName,
+          colony: schema.contacts.colony,
+          municipalityName: schema.municipalities.name,
+          municipalityKind: schema.municipalities.kind
+        })
+        .from(queue)
+        .innerJoin(schema.contacts, eq(schema.contacts.id, queue.contactId))
+        .leftJoin(schema.municipalities, eq(schema.contacts.municipalityId, schema.municipalities.id))
+        .where(and(eq(queue.campaignId, camp.id), canceladasPorLaPausa));
+      for (const f of filas) {
+        await tx
+          .update(queue)
+          .set({ messageTextEncrypted: renderizarPlantilla(textoNuevo, variablesDeCiudadano(f)) })
+          .where(eq(queue.id, f.id));
+      }
+      reescritas = filas.length;
+    }
+
+    await tx.insert(schema.auditLogs).values({
+      actorUserId: actor.actorId,
+      action: "whatsapp.campaign_update",
+      entityType: "whatsapp_campaign",
+      entityId: camp.id,
+      correlationId: actor.correlationId,
+      beforeData: Object.fromEntries(campos.map((k) => [k, k === "name" ? camp.name : camp.messageTemplate])),
+      afterData: { campos, ...Object.fromEntries(campos.map((k) => [k, k === "name" ? set.name : set.messageTemplate])), reescritas }
+    });
+    return { reescritas };
+  });
+  if (!resultado) return yaNoSeCorrige;
+
+  return { ok: true as const, campaignId: camp.id, campos, reescritas: resultado.reescritas };
 }
 
 export async function pausarOCancelarCampana(
@@ -1186,22 +1576,36 @@ export async function pausarOCancelarCampana(
   const [camp] = await db
     .select({ id: campaigns.id })
     .from(campaigns)
-    .where(
-      and(
-        eq(campaigns.id, campaignId),
-        alcance.isMaster ? undefined : alcance.adminMunicipalityId ? eq(campaigns.municipalityId, alcance.adminMunicipalityId) : sql`false`
-      )
-    )
+    .where(and(eq(campaigns.id, campaignId), campanasDelAlcance(alcance)))
     .limit(1);
   if (!camp) return fallo(404, "not_found", "Campaña no encontrada.");
 
-  await db.transaction(async (tx) => {
-    await tx.update(campaigns).set({ status: nuevoEstado, updatedAt: new Date() }).where(eq(campaigns.id, camp.id));
+  // Solo se pausa lo que se está enviando, y solo se cancela lo que no ha terminado: «pausar» una terminada
+  // o cancelada la dejaba lista para reanudar y volvía a escribirle al segmento.
+  const desde: string[] = nuevoEstado === "pausada" ? ["enviando"] : ["borrador", "pausada", "enviando"];
+  const cambiada = await db.transaction(async (tx) => {
+    const [fila] = await tx
+      .update(campaigns)
+      .set({ status: nuevoEstado, updatedAt: new Date() })
+      .where(and(eq(campaigns.id, camp.id), inArray(campaigns.status, desde)))
+      .returning({ id: campaigns.id });
+    if (!fila) return false;
+    // El motivo distingue lo que detuvo la pausa (vuelve al reanudar) de lo que canceló una baja (no vuelve).
     await tx
       .update(queue)
-      .set({ status: "cancelled" })
+      .set({ status: "cancelled", lastError: nuevoEstado === "pausada" ? MOTIVO_PAUSA_DE_CAMPANA : MOTIVO_CAMPANA_CANCELADA })
       .where(and(eq(queue.campaignId, camp.id), eq(queue.status, "pending")));
+    return true;
   });
+  if (!cambiada) {
+    return fallo(
+      409,
+      "estado",
+      nuevoEstado === "pausada"
+        ? "Esta campaña no se está enviando: no hay nada que pausar. Revisa la lista."
+        : "Esta campaña ya terminó o ya se canceló. Revisa la lista."
+    );
+  }
 
   await auditar(actor, "whatsapp.campaign_pause", "whatsapp_campaign", camp.id, { estado: nuevoEstado });
   return { ok: true as const };
@@ -1210,30 +1614,28 @@ export async function pausarOCancelarCampana(
 export async function listarCampanasWhatsapp(alcance: UserNetworkScope) {
   if (!alcance.isAdmin) return [];
   const db = getDatabaseClient();
-  const filas = await db
-    .select({
-      id: campaigns.id,
-      name: campaigns.name,
-      kind: campaigns.kind,
-      status: campaigns.status,
-      messageTemplate: campaigns.messageTemplate,
-      totalTargeted: campaigns.totalTargeted,
-      totalSent: campaigns.totalSent,
-      totalFailed: campaigns.totalFailed,
-      municipalityName: schema.municipalities.name,
-      createdAt: campaigns.createdAt
-    })
-    .from(campaigns)
-    .leftJoin(schema.municipalities, eq(campaigns.municipalityId, schema.municipalities.id))
-    .where(
-      alcance.isMaster
-        ? undefined
-        : alcance.adminMunicipalityId
-          ? eq(campaigns.municipalityId, alcance.adminMunicipalityId)
-          : sql`false`
-    )
-    .orderBy(desc(campaigns.createdAt))
-    .limit(40);
+  const [filas] = await Promise.all([
+    db
+      .select({
+        id: campaigns.id,
+        name: campaigns.name,
+        kind: campaigns.kind,
+        status: campaigns.status,
+        messageTemplate: campaigns.messageTemplate,
+        totalTargeted: campaigns.totalTargeted,
+        totalSent: campaigns.totalSent,
+        totalFailed: campaigns.totalFailed,
+        municipalityName: schema.municipalities.name,
+        createdAt: campaigns.createdAt
+      })
+      .from(campaigns)
+      .leftJoin(schema.municipalities, eq(campaigns.municipalityId, schema.municipalities.id))
+      .where(campanasDelAlcance(alcance))
+      .orderBy(desc(campaigns.createdAt))
+      .limit(40),
+    // Deja al día `limiteDiarioWhatsapp()` para la pantalla, que lo pide junto con esta lista.
+    refrescarLimiteDiario()
+  ]);
 
   return filas.map((f) => ({ ...f, createdAt: f.createdAt.toISOString() }));
 }
@@ -1260,6 +1662,80 @@ export async function asegurarReglasPorOmision() {
   }
 }
 
+export type TipoDeRegla = "cumpleanos" | "fecha_conmemorativa" | "agenda_diaria" | "incidencias_rezagadas" | "stock_bajo";
+
+/**
+ * Lo que puede crear la administración municipal: felicitaciones a los ciudadanos de su municipio. Los
+ * avisos al equipo (agenda de la mañana, Logística) los maneja el maestro.
+ */
+const TIPOS_DE_REGLA_MUNICIPAL: ReadonlySet<TipoDeRegla> = new Set<TipoDeRegla>(["cumpleanos", "fecha_conmemorativa"]);
+
+/** Cuánto tiempo se considera «la misma alta» una regla idéntica de la misma persona (reintento sin señal). */
+const MINUTOS_PARA_ALTA_REPETIDA = 10;
+
+const NOMBRES_DE_MES = [
+  "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"
+] as const;
+
+/**
+ * ¿Puede cambiar esta regla? El maestro, todas; la administración municipal, solo las felicitaciones de su
+ * municipio (un aviso al equipo de su municipio que quedó de antes, como la agenda o Logística, no).
+ */
+function puedeEditarRegla(alcance: UserNetworkScope, municipalityId: string | null, kind: string): boolean {
+  if (!alcance.isAdmin) return false;
+  if (alcance.isMaster) return true;
+  return (
+    Boolean(alcance.adminMunicipalityId) &&
+    municipalityId === alcance.adminMunicipalityId &&
+    TIPOS_DE_REGLA_MUNICIPAL.has(kind as TipoDeRegla)
+  );
+}
+
+/** Las reglas que puede cambiar quien pregunta (una estatal, de otro municipio o de otro tipo no existe para él: 404). */
+function reglasQuePuedeEditar(alcance: UserNetworkScope): SQL | undefined {
+  if (alcance.isMaster) return undefined;
+  return alcance.adminMunicipalityId
+    ? and(eq(rules.municipalityId, alcance.adminMunicipalityId), inArray(rules.kind, [...TIPOS_DE_REGLA_MUNICIPAL]))
+    : sql`false`;
+}
+
+const tipoDeMensajeDeRegla = (kind: string): TipoDeMensaje =>
+  (["cumpleanos", "fecha_conmemorativa", "agenda_diaria", "stock_bajo", "incidencias_rezagadas"] as const).find((k) => k === kind) ??
+  "fecha_conmemorativa";
+
+function revisarNombreDeRegla(name: string): FalloWhatsapp | null {
+  return name.length < 2 || name.length > 120
+    ? fallo(400, "nombre_invalido", "Escribe un nombre para la regla (de 2 a 120 caracteres).")
+    : null;
+}
+
+function revisarMensajeDeRegla(messageTemplate: string, kind: string): FalloWhatsapp | null {
+  if (messageTemplate.length < 5 || messageTemplate.length > 1800) {
+    return fallo(400, "mensaje_invalido", "Escribe el mensaje (de 5 a 1,800 caracteres).");
+  }
+  const revision = revisarMarcadores(messageTemplate, tipoDeMensajeDeRegla(kind));
+  return revision.ok ? null : fallo(400, "marcador_invalido", revision.error);
+}
+
+function revisarHoraDeRegla(sendHour: unknown): FalloWhatsapp | null {
+  return horaDeEnvioValida(sendHour)
+    ? null
+    : fallo(
+        400,
+        "hora_invalida",
+        `La hora de envío va de ${HORA_MINIMA_DE_ENVIO} a ${HORA_MAXIMA_DE_ENVIO} h: de noche no se mandan mensajes.`
+      );
+}
+
+function revisarFechaDeRegla(day: number | null | undefined, month: number | null | undefined): FalloWhatsapp | null {
+  if (!day || !month) return fallo(400, "fecha_requerida", "Escribe el día y el mes de la fecha conmemorativa.");
+  if (!fechaConmemorativaValida(day, month)) {
+    const mes = NOMBRES_DE_MES[month - 1];
+    return fallo(400, "fecha_invalida", mes ? `El ${day} de ${mes} no existe. Revisa el día y el mes.` : "Esa fecha no existe. Revisa el día y el mes.");
+  }
+  return null;
+}
+
 export async function listarReglasWhatsapp(alcance: UserNetworkScope) {
   if (!alcance.isAdmin) return [];
   await asegurarReglasPorOmision();
@@ -1275,6 +1751,7 @@ export async function listarReglasWhatsapp(alcance: UserNetworkScope) {
       sendHour: rules.sendHour,
       enabled: rules.enabled,
       municipalityId: rules.municipalityId,
+      /** `null`: la regla es estatal. */
       municipalityName: schema.municipalities.name
     })
     .from(rules)
@@ -1288,14 +1765,15 @@ export async function listarReglasWhatsapp(alcance: UserNetworkScope) {
     )
     .orderBy(rules.kind, rules.month, rules.day, rules.name);
 
-  return filas;
+  // La administración municipal ve las estatales para saber qué sale, pero no las cambia.
+  return filas.map((f) => ({ ...f, puedeEditar: puedeEditarRegla(alcance, f.municipalityId, f.kind) }));
 }
 
 export async function crearReglaWhatsapp(
   actor: ActorContext,
   alcance: UserNetworkScope,
   datos: {
-    kind: "cumpleanos" | "fecha_conmemorativa" | "agenda_diaria" | "incidencias_rezagadas" | "stock_bajo";
+    kind: TipoDeRegla;
     name: string;
     messageTemplate: string;
     month?: number | null | undefined;
@@ -1305,42 +1783,88 @@ export async function crearReglaWhatsapp(
   }
 ) {
   if (!alcance.isAdmin) return fallo(403, "forbidden", "Solo administración puede crear reglas automáticas.");
-  const name = datos.name.trim();
-  const messageTemplate = datos.messageTemplate.trim();
-  if (!name || !messageTemplate) return fallo(400, "datos_incompletos", "Escribe el nombre y el mensaje de la regla.");
-  if (datos.kind === "fecha_conmemorativa" && (!datos.month || !datos.day)) {
-    return fallo(400, "fecha_requerida", "Indica el día y el mes de la fecha conmemorativa.");
+  // No tiene rama en el motor: una regla así nunca mandaría nada.
+  if (datos.kind === "incidencias_rezagadas") return fallo(400, "tipo_no_disponible", "Ese aviso todavía no existe.");
+  // Sin municipio, la regla quedaría «estatal» y le llegaría a todo Jalisco.
+  if (!alcance.isMaster && !alcance.adminMunicipalityId) {
+    return fallo(403, "sin_municipio", "Todavía no tienes un municipio asignado. Pide al administrador maestro que te lo asigne para crear reglas.");
+  }
+  if (!alcance.isMaster && !TIPOS_DE_REGLA_MUNICIPAL.has(datos.kind)) {
+    return fallo(403, "solo_maestro", "Los avisos al equipo (agenda de la mañana y Logística) los maneja la administración estatal.");
   }
 
+  const name = datos.name.trim();
+  const messageTemplate = datos.messageTemplate.trim();
+  const esFecha = datos.kind === "fecha_conmemorativa";
+  const problema =
+    revisarNombreDeRegla(name) ??
+    revisarMensajeDeRegla(messageTemplate, datos.kind) ??
+    revisarHoraDeRegla(datos.sendHour) ??
+    (esFecha ? revisarFechaDeRegla(datos.day, datos.month) : null);
+  if (problema) return problema;
+
+  // Sin esto, en una base nueva el primer alta dejaba sin crear las reglas de siempre.
+  await asegurarReglasPorOmision();
+  const municipalityId = alcance.isMaster ? null : alcance.adminMunicipalityId;
   const db = getDatabaseClient();
+  // Con mala señal la respuesta puede perderse aunque la regla sí se guardó. Si la misma persona vuelve a
+  // mandar exactamente la misma regla en los minutos siguientes, se responde con la que ya existe en vez
+  // de crear otra (serían dos mensajes el mismo día a cada persona).
+  const [repetida] = await db
+    .select({ id: rules.id })
+    .from(rules)
+    .where(
+      and(
+        eq(rules.createdByUserId, actor.actorId),
+        eq(rules.kind, datos.kind),
+        municipalityId ? eq(rules.municipalityId, municipalityId) : isNull(rules.municipalityId),
+        eq(rules.name, name),
+        eq(rules.messageTemplate, messageTemplate),
+        eq(rules.sendHour, datos.sendHour),
+        esFecha ? and(eq(rules.day, datos.day!), eq(rules.month, datos.month!)) : undefined,
+        gt(rules.createdAt, new Date(Date.now() - MINUTOS_PARA_ALTA_REPETIDA * 60_000))
+      )
+    )
+    .limit(1);
+  if (repetida) return { ok: true as const, id: repetida.id, repetida: true };
+
   const [creada] = await db
     .insert(rules)
     .values({
       kind: datos.kind,
       name,
       messageTemplate,
-      month: datos.month ?? null,
-      day: datos.day ?? null,
+      month: esFecha ? datos.month! : null,
+      day: esFecha ? datos.day! : null,
       sendHour: datos.sendHour,
       enabled: datos.enabled,
-      municipalityId: alcance.isMaster ? null : alcance.adminMunicipalityId,
+      municipalityId,
       createdByUserId: actor.actorId
     })
     .returning({ id: rules.id });
 
   await auditar(actor, "whatsapp.rule_create", "whatsapp_automation_rule", creada!.id, {
     kind: datos.kind,
-    enabled: datos.enabled
+    name,
+    enabled: datos.enabled,
+    sendHour: datos.sendHour,
+    ...(esFecha ? { day: datos.day, month: datos.month } : {}),
+    municipalityId
   });
-  return { ok: true as const, id: creada!.id };
+  return { ok: true as const, id: creada!.id, repetida: false };
 }
 
-export async function actualizarReglaWhatsapp(
-  actor: ActorContext,
-  alcance: UserNetworkScope,
-  ruleId: string,
-  cambios: { enabled?: boolean | undefined; messageTemplate?: string | undefined; sendHour?: number | undefined }
-) {
+type CambiosDeRegla = {
+  enabled?: boolean | undefined;
+  name?: string | undefined;
+  messageTemplate?: string | undefined;
+  sendHour?: number | undefined;
+  /** Solo cuentan en una fecha conmemorativa. */
+  day?: number | null | undefined;
+  month?: number | null | undefined;
+};
+
+export async function actualizarReglaWhatsapp(actor: ActorContext, alcance: UserNetworkScope, ruleId: string, cambios: CambiosDeRegla) {
   if (!alcance.isAdmin) return fallo(403, "forbidden", "Solo administración puede modificar reglas automáticas.");
   if (!esUuid(ruleId)) return fallo(404, "not_found", "Regla no encontrada.");
 
@@ -1348,25 +1872,48 @@ export async function actualizarReglaWhatsapp(
   const [existente] = await db
     .select()
     .from(rules)
-    .where(
-      and(
-        eq(rules.id, ruleId),
-        alcance.isMaster ? undefined : alcance.adminMunicipalityId ? eq(rules.municipalityId, alcance.adminMunicipalityId) : sql`false`
-      )
-    )
+    .where(and(eq(rules.id, ruleId), reglasQuePuedeEditar(alcance)))
     .limit(1);
   if (!existente) return fallo(404, "not_found", "Regla no encontrada.");
 
-  const set: Partial<typeof rules.$inferInsert> = { updatedAt: new Date() };
-  if (cambios.enabled !== undefined) set.enabled = cambios.enabled;
-  if (cambios.messageTemplate !== undefined && cambios.messageTemplate.trim()) set.messageTemplate = cambios.messageTemplate.trim();
-  if (cambios.sendHour !== undefined && cambios.sendHour >= 0 && cambios.sendHour <= 23) set.sendHour = cambios.sendHour;
+  const name = cambios.name?.trim();
+  const messageTemplate = cambios.messageTemplate?.trim();
+  const esFecha = existente.kind === "fecha_conmemorativa";
+  const cambiaFecha = esFecha && (cambios.day !== undefined || cambios.month !== undefined);
+  const day = cambios.day !== undefined ? cambios.day : existente.day;
+  const month = cambios.month !== undefined ? cambios.month : existente.month;
 
-  await db.update(rules).set(set).where(eq(rules.id, existente.id));
-  await auditar(actor, "whatsapp.rule_update", "whatsapp_automation_rule", existente.id, {
-    enabled: set.enabled ?? existente.enabled
-  });
-  return { ok: true as const };
+  const problema =
+    (name !== undefined ? revisarNombreDeRegla(name) : null) ??
+    (messageTemplate !== undefined ? revisarMensajeDeRegla(messageTemplate, existente.kind) : null) ??
+    (cambios.sendHour !== undefined ? revisarHoraDeRegla(cambios.sendHour) : null) ??
+    (cambiaFecha ? revisarFechaDeRegla(day, month) : null);
+  if (problema) return problema;
+
+  // Solo lo que de verdad cambia: eso es lo que queda en la auditoría.
+  const nuevos: Partial<Pick<typeof rules.$inferInsert, "enabled" | "name" | "messageTemplate" | "sendHour" | "day" | "month">> = {};
+  if (cambios.enabled !== undefined && cambios.enabled !== existente.enabled) nuevos.enabled = cambios.enabled;
+  if (name !== undefined && name !== existente.name) nuevos.name = name;
+  if (messageTemplate !== undefined && messageTemplate !== existente.messageTemplate) nuevos.messageTemplate = messageTemplate;
+  if (cambios.sendHour !== undefined && cambios.sendHour !== existente.sendHour) nuevos.sendHour = cambios.sendHour;
+  if (cambiaFecha && day !== existente.day) nuevos.day = day;
+  if (cambiaFecha && month !== existente.month) nuevos.month = month;
+  const campos = Object.keys(nuevos) as Array<keyof typeof nuevos>;
+  if (!campos.length) return { ok: true as const, id: existente.id, campos };
+
+  await db
+    .update(rules)
+    .set({ ...nuevos, updatedAt: new Date() })
+    .where(eq(rules.id, existente.id));
+  await auditar(
+    actor,
+    "whatsapp.rule_update",
+    "whatsapp_automation_rule",
+    existente.id,
+    { campos, ...nuevos },
+    Object.fromEntries(campos.map((k) => [k, existente[k]]))
+  );
+  return { ok: true as const, id: existente.id, campos };
 }
 
 // -----------------------------------------------------------------------------
@@ -1519,10 +2066,98 @@ export async function cancelarPendientesPorBaja(entrada: { contactId: string | n
   if (!destinatario.length) return 0;
   const canceladas = await getDatabaseClient()
     .update(q)
-    .set({ status: "cancelled", lastError: "El destinatario pidió la baja." })
+    .set({ status: "cancelled", lastError: MOTIVO_BAJA_DEL_TELEFONO })
     .where(and(eq(q.status, "pending"), or(...destinatario)))
     .returning({ id: q.id });
   return canceladas.length;
+}
+
+/** Las fichas de un teléfono: por sus huellas (todas las formas del número) y, si se sabe, la ficha que escribió. */
+function fichasDelTelefono(entrada: { huellasTelefono: readonly string[]; contactId?: string | null | undefined }): SQL | undefined {
+  const c = schema.contacts;
+  const destino = [
+    entrada.huellasTelefono.length ? inArray(c.phoneHash, [...entrada.huellasTelefono]) : undefined,
+    entrada.contactId ? eq(c.id, entrada.contactId) : undefined
+  ].filter((x): x is SQL => Boolean(x));
+  return destino.length ? or(...destino) : undefined;
+}
+
+/**
+ * BAJA desde un teléfono: quedan de baja TODAS las fichas con ese número (la familia que comparte
+ * celular), no solo la primera que se encontró; si no, la siguiente campaña le volvía a escribir por las
+ * otras fichas. Cada ficha que cambia queda en la auditoría. Devuelve cuántas quedaron de baja.
+ */
+export async function darDeBajaElTelefono(entrada: { huellasTelefono: string[]; contactId?: string | null | undefined }): Promise<number> {
+  const fichas = fichasDelTelefono(entrada);
+  if (!fichas) return 0;
+  const db = getDatabaseClient();
+  // Las que ya estaban de baja conservan su fecha.
+  const marcadas = await db
+    .update(schema.contacts)
+    .set({ whatsappOptOutAt: new Date(), whatsappOptIn: false })
+    .where(and(fichas, isNull(schema.contacts.whatsappOptOutAt)))
+    .returning({ id: schema.contacts.id });
+  if (marcadas.length) {
+    const correlationId = crypto.randomUUID();
+    await db.insert(schema.auditLogs).values(
+      marcadas.map((m) => ({
+        actorUserId: null,
+        action: "whatsapp.opt_out",
+        entityType: "contact",
+        entityId: m.id,
+        afterData: { canal: "whatsapp" },
+        correlationId
+      }))
+    );
+  }
+  return marcadas.length;
+}
+
+/**
+ * El camino contrario: quien se vuelve a registrar por WhatsApp quita la baja de todas las fichas de su
+ * teléfono, igual que la baja las alcanzó a todas. El permiso («ya aceptó mensajes») solo se da a la ficha
+ * que se registró y a las que ya lo habían dado antes: quien nunca aceptó no entra a las campañas «solo
+ * con permiso». Cada ficha que cambia queda en la auditoría (`whatsapp.opt_in`), como la baja. Devuelve
+ * cuántas cambiaron.
+ */
+export async function volverAAceptarMensajesDelTelefono(entrada: {
+  huellasTelefono: string[];
+  contactId?: string | null | undefined;
+}): Promise<number> {
+  const fichas = fichasDelTelefono(entrada);
+  if (!fichas) return 0;
+  const c = schema.contacts;
+  const db = getDatabaseClient();
+  const ahora = new Date();
+  const recibePermiso = or(
+    entrada.contactId ? eq(c.id, entrada.contactId) : undefined,
+    isNotNull(c.whatsappOptInAt)
+  )!;
+  // Solo las que de verdad cambian: las que estaban de baja o las que reciben otra vez el permiso.
+  const cambiadas = await db
+    .update(c)
+    .set({
+      whatsappOptOutAt: null,
+      whatsappOptIn: sql`CASE WHEN ${recibePermiso} THEN true ELSE ${c.whatsappOptIn} END`,
+      whatsappOptInAt: sql`CASE WHEN ${recibePermiso} THEN ${ahora.toISOString()}::timestamptz ELSE ${c.whatsappOptInAt} END`,
+      whatsappOptInSource: sql`CASE WHEN ${recibePermiso} THEN 'whatsapp' ELSE ${c.whatsappOptInSource} END`
+    })
+    .where(and(fichas, or(isNotNull(c.whatsappOptOutAt), and(eq(c.whatsappOptIn, false), recibePermiso))))
+    .returning({ id: c.id });
+  if (cambiadas.length) {
+    const correlationId = crypto.randomUUID();
+    await db.insert(schema.auditLogs).values(
+      cambiadas.map((m) => ({
+        actorUserId: null,
+        action: "whatsapp.opt_in",
+        entityType: "contact",
+        entityId: m.id,
+        afterData: { canal: "whatsapp", origen: "auto_registro" },
+        correlationId
+      }))
+    );
+  }
+  return cambiadas.length;
 }
 
 export async function encolarAlertaSolicitudBrigada(entrada: {
@@ -1572,122 +2207,150 @@ export async function encolarAlertaSolicitudBrigada(entrada: {
   return enviados;
 }
 
+/** Reglas con el mensaje mal escrito que ya se anotaron en el registro (una vez por texto, no cada minuto). */
+const reglasConErrorYaAnotadas = new Set<string>();
+
+/** ¿El mensaje de la regla trae un marcador mal escrito? Lo anota una vez en el registro del worker. */
+function mensajeDeReglaConError(regla: { id: string; name: string; kind: string; messageTemplate: string }): boolean {
+  const revision = revisarMarcadores(regla.messageTemplate, tipoDeMensajeDeRegla(regla.kind));
+  if (revision.ok) return false;
+  const clave = `${regla.id}:${regla.messageTemplate}`;
+  if (!reglasConErrorYaAnotadas.has(clave)) {
+    reglasConErrorYaAnotadas.add(clave);
+    console.warn(`[whatsapp] La regla «${regla.name}» (${regla.id}) no se manda hasta que se corrija: ${revision.error}`);
+  }
+  return true;
+}
+
+/** Cuántos ciudadanos encola, como mucho, cada felicitación en una vuelta del motor (una por minuto). */
+const TANDA_DE_CIUDADANOS = 2000;
+
+type ReglaGuardada = typeof rules.$inferSelect;
+
+/** Los (mes, día) de nacimiento que se felicitan hoy: quien nació un 29 de febrero, el 28 en años no bisiestos. */
+function nacimientosQueSeFelicitanHoy(hoy: ReturnType<typeof fechaEnJalisco>): Array<readonly [number, number]> {
+  const fechas: Array<readonly [number, number]> = [[hoy.mes, hoy.dia]];
+  if (hoy.mes === 2 && hoy.dia === 28 && !esAnioBisiesto(hoy.anio)) fechas.push([2, 29]);
+  return fechas;
+}
+
+/**
+ * Felicitación a ciudadanos (cumpleaños o fecha conmemorativa) por tandas ordenadas por id: en cada vuelta
+ * se encolan hasta `tanda` personas que todavía no tienen su mensaje de este periodo; la vuelta siguiente
+ * sigue con las que faltan. Antes se releían siempre las mismas 2,000 fichas y a las demás nunca les
+ * llegaba (y el cumpleaños leía el padrón entero cada minuto). Devuelve cuántos mensajes encoló.
+ */
+async function felicitarCiudadanos(regla: ReglaGuardada, ahora: Date, hoy: ReturnType<typeof fechaEnJalisco>, tanda: number): Promise<number> {
+  const db = getDatabaseClient();
+  const c = schema.contacts;
+  const esCumpleanos = regla.kind === "cumpleanos";
+  const periodKey = esCumpleanos ? String(hoy.anio) : hoy.claveDia;
+  const prefijo = `rule:${regla.id}:contact:`;
+  const sufijo = `:${periodKey}`;
+
+  const condiciones: SQL[] = [
+    eq(c.status, "active"),
+    isNotNull(c.phone),
+    isNull(c.whatsappOptOutAt),
+    sinBajaEnElMismoTelefono,
+    // Quien ya tiene su mensaje de este periodo no se vuelve a leer.
+    sql`NOT EXISTS (
+      SELECT 1 FROM whatsapp_outbound_queue ya
+      WHERE ya.idempotency_key = ${prefijo} || contacts.id::text || ${sufijo}
+    )`
+  ];
+  if (regla.municipalityId) condiciones.push(eq(c.municipalityId, regla.municipalityId));
+  if (esCumpleanos) {
+    // `birth_date` se guarda a medianoche UTC (ver `esCumpleanosHoy`): el mes y el día se leen en UTC.
+    const fechas = nacimientosQueSeFelicitanHoy(hoy).map(
+      ([mes, dia]) =>
+        sql`(extract(month FROM contacts.birth_date AT TIME ZONE 'UTC') = ${mes} AND extract(day FROM contacts.birth_date AT TIME ZONE 'UTC') = ${dia})`
+    );
+    condiciones.push(isNotNull(c.birthDate), or(...fechas)!);
+  }
+
+  let encolados = 0;
+  let desde: string | null = null;
+  // Se avanza por id hasta juntar una tanda o acabar: una ficha que no se puede mandar (teléfono
+  // ilegible) no detiene a las que siguen.
+  for (;;) {
+    const filas = await db
+      .select({
+        id: c.id,
+        displayName: c.displayName,
+        firstName: c.firstName,
+        phone: c.phone,
+        colony: c.colony,
+        birthDate: c.birthDate,
+        municipalityName: schema.municipalities.name,
+        municipalityKind: schema.municipalities.kind
+      })
+      .from(c)
+      .leftJoin(schema.municipalities, eq(c.municipalityId, schema.municipalities.id))
+      .where(and(...condiciones, desde ? gt(c.id, desde) : undefined))
+      .orderBy(asc(c.id))
+      .limit(tanda);
+
+    for (const f of filas) {
+      // Una tanda por vuelta y por regla: lo que falta sale en la siguiente (un minuto después).
+      if (encolados >= tanda) break;
+      if (!f.phone || esValorCifrado(f.phone)) continue;
+      if (esCumpleanos && !esCumpleanosHoy(f.birthDate, ahora)) continue;
+
+      const { encolado, queueId } = await encolarMensajeWhatsapp({
+        telefono: f.phone,
+        mensaje: renderizarPlantilla(regla.messageTemplate, variablesDeCiudadano(f)),
+        idempotencyKey: `${prefijo}${f.id}${sufijo}`,
+        priority: esCumpleanos ? 4 : 5,
+        ruleId: regla.id,
+        contactId: f.id
+      });
+      if (encolado) {
+        encolados += 1;
+        await db
+          .insert(dispatchLog)
+          .values({ ruleId: regla.id, recipientType: "contact", recipientId: f.id, periodKey, outboundQueueId: queueId })
+          .onConflictDoNothing();
+      }
+    }
+    if (filas.length < tanda || encolados >= tanda) break;
+    desde = filas[filas.length - 1]!.id;
+  }
+  return encolados;
+}
+
 /**
  * Ejecuta las reglas programadas habilitadas para el momento actual en Jalisco:
  * - cumpleaños automáticos (`cumpleanos`),
  * - fechas conmemorativas (`fecha_conmemorativa`),
  * - recordatorios matutinos de Agenda (`agenda_diaria`),
  * - alertas de artículos por agotarse en Logística (`stock_bajo`).
+ *
+ * Una regla con municipio solo le llega a ese municipio; una estatal (sin municipio), a todo Jalisco.
+ * `tamanoDeTanda` es cuántos ciudadanos encola cada felicitación por vuelta (las pruebas lo achican).
  */
-export async function procesarReglasProgramadas(ahora: Date = new Date()): Promise<{ encolados: number }> {
+export async function procesarReglasProgramadas(
+  ahora: Date = new Date(),
+  opciones: { tamanoDeTanda?: number | undefined } = {}
+): Promise<{ encolados: number }> {
   await asegurarReglasPorOmision();
   const db = getDatabaseClient();
   const hoy = fechaEnJalisco(ahora);
+  const tanda = Math.max(1, Math.floor(opciones.tamanoDeTanda ?? TANDA_DE_CIUDADANOS));
 
   const activas = await db.select().from(rules).where(eq(rules.enabled, true));
   let encolados = 0;
 
   for (const regla of activas) {
-    if (hoy.hora < regla.sendHour || hoy.hora > 20) continue;
+    if (hoy.hora < regla.sendHour || hoy.hora > HORA_MAXIMA_DE_ENVIO) continue;
+    // Una regla guardada antes de que se revisaran los marcadores («{nombre}») no sale así: se salta
+    // hasta que alguien la corrija (la pantalla la marca «Mensaje con un error»).
+    if (mensajeDeReglaConError(regla)) continue;
 
     if (regla.kind === "cumpleanos") {
-      const ciudadanos = await db
-        .select({
-          id: schema.contacts.id,
-          displayName: schema.contacts.displayName,
-          firstName: schema.contacts.firstName,
-          phone: schema.contacts.phone,
-          birthDate: schema.contacts.birthDate,
-          municipalityName: schema.municipalities.name
-        })
-        .from(schema.contacts)
-        .leftJoin(schema.municipalities, eq(schema.contacts.municipalityId, schema.municipalities.id))
-        .where(
-          and(
-            eq(schema.contacts.status, "active"),
-            isNotNull(schema.contacts.birthDate),
-            isNotNull(schema.contacts.phone),
-            isNull(schema.contacts.whatsappOptOutAt),
-            regla.municipalityId ? eq(schema.contacts.municipalityId, regla.municipalityId) : undefined
-          )
-        );
-
-      for (const c of ciudadanos) {
-        if (!c.phone || esValorCifrado(c.phone)) continue;
-        if (!esCumpleanosHoy(c.birthDate, ahora)) continue;
-
-        const periodKey = String(hoy.anio);
-        const clave = `rule:${regla.id}:contact:${c.id}:${periodKey}`;
-        const nombre = (c.firstName && !esValorCifrado(c.firstName) ? c.firstName : c.displayName.split(/\s+/)[0]) || "vecino";
-        const mensaje = renderizarPlantilla(regla.messageTemplate, {
-          nombre,
-          nombre_completo: c.displayName,
-          municipio: c.municipalityName ?? ""
-        });
-
-        const { encolado, queueId } = await encolarMensajeWhatsapp({
-          telefono: c.phone,
-          mensaje,
-          idempotencyKey: clave,
-          priority: 4,
-          ruleId: regla.id,
-          contactId: c.id
-        });
-        if (encolado) {
-          encolados += 1;
-          await db
-            .insert(dispatchLog)
-            .values({ ruleId: regla.id, recipientType: "contact", recipientId: c.id, periodKey, outboundQueueId: queueId })
-            .onConflictDoNothing();
-        }
-      }
+      encolados += await felicitarCiudadanos(regla, ahora, hoy, tanda);
     } else if (regla.kind === "fecha_conmemorativa" && regla.month === hoy.mes && regla.day === hoy.dia) {
-      const ciudadanos = await db
-        .select({
-          id: schema.contacts.id,
-          displayName: schema.contacts.displayName,
-          firstName: schema.contacts.firstName,
-          phone: schema.contacts.phone,
-          municipalityName: schema.municipalities.name
-        })
-        .from(schema.contacts)
-        .leftJoin(schema.municipalities, eq(schema.contacts.municipalityId, schema.municipalities.id))
-        .where(
-          and(
-            eq(schema.contacts.status, "active"),
-            isNotNull(schema.contacts.phone),
-            isNull(schema.contacts.whatsappOptOutAt),
-            regla.municipalityId ? eq(schema.contacts.municipalityId, regla.municipalityId) : undefined
-          )
-        )
-        .limit(2000);
-
-      for (const c of ciudadanos) {
-        if (!c.phone || esValorCifrado(c.phone)) continue;
-        const periodKey = hoy.claveDia;
-        const nombre = (c.firstName && !esValorCifrado(c.firstName) ? c.firstName : c.displayName.split(/\s+/)[0]) || "vecino";
-        const mensaje = renderizarPlantilla(regla.messageTemplate, {
-          nombre,
-          nombre_completo: c.displayName,
-          municipio: c.municipalityName ?? ""
-        });
-
-        const { encolado, queueId } = await encolarMensajeWhatsapp({
-          telefono: c.phone,
-          mensaje,
-          idempotencyKey: `rule:${regla.id}:contact:${c.id}:${periodKey}`,
-          priority: 5,
-          ruleId: regla.id,
-          contactId: c.id
-        });
-        if (encolado) {
-          encolados += 1;
-          await db
-            .insert(dispatchLog)
-            .values({ ruleId: regla.id, recipientType: "contact", recipientId: c.id, periodKey, outboundQueueId: queueId })
-            .onConflictDoNothing();
-        }
-      }
+      encolados += await felicitarCiudadanos(regla, ahora, hoy, tanda);
     } else if (regla.kind === "agenda_diaria") {
       const usuarios = await db
         .select({
@@ -1701,7 +2364,8 @@ export async function procesarReglasProgramadas(ahora: Date = new Date()): Promi
           and(
             eq(schema.userProfiles.status, "active"),
             isNotNull(schema.userProfiles.whatsappVerifiedPhoneHash),
-            isNotNull(schema.userProfiles.phone)
+            isNotNull(schema.userProfiles.phone),
+            regla.municipalityId ? eq(schema.userProfiles.municipalityId, regla.municipalityId) : undefined
           )
         );
 
@@ -1714,9 +2378,11 @@ export async function procesarReglasProgramadas(ahora: Date = new Date()): Promi
         const rec = await recordatoriosDe(alcance, ahora).catch(() => null);
         if (!rec || rec.totalVencidas + rec.totalProximas === 0) continue;
 
-        const resumen = `${rec.totalVencidas} actividad(es) vencida(s) y ${rec.totalProximas} próxima(s) en las siguientes 24 h`;
+        const resumen = resumenDeAgenda(rec.totalVencidas, rec.totalProximas);
         const mensaje = renderizarPlantilla(regla.messageTemplate, {
-          nombre: u.displayName.split(/\s+/)[0] || u.displayName,
+          // El nombre de pila de su cuenta, sin títulos («Lic. Ana López» → «Ana»); el completo, aparte.
+          nombre: nombreParaSaludo(u.displayName),
+          nombre_completo: u.displayName,
           resumen,
           enlace: `${urlBaseDeLaApp()}/equipo`
         });
@@ -1746,7 +2412,8 @@ export async function procesarReglasProgramadas(ahora: Date = new Date()): Promi
           minQuantity: schema.inventoryItems.minQuantity,
           warehouseName: schema.warehouses.name,
           municipalityId: schema.warehouses.municipalityId,
-          municipalityName: schema.municipalities.name
+          municipalityName: schema.municipalities.name,
+          municipalityKind: schema.municipalities.kind
         })
         .from(schema.inventoryItems)
         .innerJoin(schema.warehouses, eq(schema.inventoryItems.warehouseId, schema.warehouses.id))
@@ -1755,7 +2422,8 @@ export async function procesarReglasProgramadas(ahora: Date = new Date()): Promi
           and(
             isNull(schema.inventoryItems.archivedAt),
             isNotNull(schema.inventoryItems.minQuantity),
-            lte(schema.inventoryItems.quantity, schema.inventoryItems.minQuantity)
+            lte(schema.inventoryItems.quantity, schema.inventoryItems.minQuantity),
+            regla.municipalityId ? eq(schema.warehouses.municipalityId, regla.municipalityId) : undefined
           )
         );
 
@@ -1763,6 +2431,7 @@ export async function procesarReglasProgramadas(ahora: Date = new Date()): Promi
         const destinatarios = await db
           .select({
             id: schema.userProfiles.id,
+            displayName: schema.userProfiles.displayName,
             phone: schema.userProfiles.phone,
             prefs: schema.userProfiles.whatsappAlertPrefs
           })
@@ -1784,9 +2453,11 @@ export async function procesarReglasProgramadas(ahora: Date = new Date()): Promi
           if (!prefs.stockBajo || !estaEnHorarioPermitido(ahora, prefs, false)) continue;
 
           const periodKey = `${hoy.claveDia}:${art.id}`;
-          const resumen = `${art.name} en ${art.warehouseName} tiene ${art.quantity} unidad(es) (mínimo ${art.minQuantity})`;
+          const resumen = resumenDeStock({ nombre: art.name, bodega: art.warehouseName, cantidad: art.quantity, minimo: art.minQuantity });
           const mensaje = renderizarPlantilla(regla.messageTemplate, {
-            municipio: art.municipalityName,
+            nombre: nombreParaSaludo(u.displayName),
+            nombre_completo: u.displayName,
+            municipio: municipioParaMensaje(art.municipalityName, art.municipalityKind),
             resumen,
             enlace: `${urlBaseDeLaApp()}/logistica`
           });
@@ -1822,12 +2493,16 @@ export async function estadoWhatsappDeCiudadano(alcance: UserNetworkScope, conta
     .select({
       optIn: schema.contacts.whatsappOptIn,
       optOutAt: schema.contacts.whatsappOptOutAt,
+      phone: schema.contacts.phone,
       lastInboundAt: schema.contacts.whatsappLastInboundAt
     })
     .from(schema.contacts)
     .where(eq(schema.contacts.id, contactId))
     .limit(1);
   if (!c) return null;
+  // La baja es del teléfono: la abuela registrada con el celular de la mamá que pidió BAJA también sale de baja.
+  const dioBaja =
+    Boolean(c.optOutAt) || (Boolean(c.phone) && !esValorCifrado(c.phone) && (await telefonoConBaja(huellasDelTelefono(c.phone))));
 
   const [conv] = await db
     .select({ id: convs.id, unreadCount: convs.unreadCount })
@@ -1837,7 +2512,7 @@ export async function estadoWhatsappDeCiudadano(alcance: UserNetworkScope, conta
 
   return {
     optIn: c.optIn,
-    dioBaja: Boolean(c.optOutAt),
+    dioBaja,
     ultimaInteraccion: c.lastInboundAt ? c.lastInboundAt.toISOString() : null,
     conversationId: conv?.id ?? null,
     unreadCount: conv?.unreadCount ?? 0

@@ -4,6 +4,7 @@ import { resolveUserNetworkScope } from "@/lib/network-hierarchy";
 import { getServerSession } from "@/lib/session-server";
 import {
   consultarConversacionesWhatsapp,
+  limiteDiarioWhatsapp,
   listarCampanasWhatsapp,
   listarReglasWhatsapp,
   obtenerResumenCuentaWhatsapp
@@ -30,6 +31,11 @@ export default async function WhatsappPage({
     alcance.isAdmin ? listarReglasWhatsapp(alcance).catch(() => []) : Promise.resolve([])
   ]);
 
+  // Para decir cuánto tarda una campaña: el mismo tope diario que respeta el envío (F5, F8).
+  const limiteDiario = alcance.isAdmin ? limiteDiarioWhatsapp() : 0;
+  // Una regla o una campaña de quien no tiene municipio saldría a todo el estado (F2, U1): primero que le asignen uno.
+  const puedeCrearReglas = alcance.isMaster || Boolean(alcance.adminMunicipalityId);
+
   const convParam = typeof params.conv === "string" ? params.conv : null;
   const tabParam = typeof params.tab === "string" ? params.tab : null;
 
@@ -44,6 +50,8 @@ export default async function WhatsappPage({
       cuentaInicial={cuentaInicial}
       campanasIniciales={campanasIniciales}
       reglasIniciales={reglasIniciales}
+      limiteDiario={limiteDiario}
+      puedeCrearReglas={puedeCrearReglas}
     />
   );
 }

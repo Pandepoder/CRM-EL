@@ -1,3 +1,4 @@
+import { esValorDeRelleno } from "./importar-ciudadanos";
 import { resolverMunicipio, sinAcentos } from "./municipios-jalisco";
 
 /**
@@ -258,15 +259,424 @@ export function estaEnHorarioPermitido(
   return !(hora >= inicio && hora < fin);
 }
 
-/** Reemplaza `{{nombre}}`, `{{municipio}}`, `{{colonia}}`, `{{folio}}`, `{{enlace}}` sin romper si falta alguno. */
+// -----------------------------------------------------------------------------
+// Plantillas de mensajes: marcadores de cada tipo, revisión, armado y vista previa
+// -----------------------------------------------------------------------------
+
+/** Cada clase de mensaje que se arma con una plantilla (campañas y reglas automáticas). */
+export type TipoDeMensaje =
+  | "campana"
+  | "cumpleanos"
+  | "fecha_conmemorativa"
+  | "agenda_diaria"
+  | "stock_bajo"
+  | "incidencias_rezagadas";
+
+export type MarcadorDePlantilla = Readonly<{ clave: string; etiqueta: string; ejemplo: string }>;
+
+/** Datos de ejemplo para enseñar cómo le llega el mensaje a una persona antes de guardarlo o enviarlo. */
+export const EJEMPLO_DE_VISTA_PREVIA: Readonly<Record<string, string>> = {
+  nombre: "María",
+  nombre_completo: "María López Hernández",
+  municipio: "Tonalá",
+  colonia: "Centro",
+  resumen: "2 visitas para hoy",
+  enlace: "https://…/equipo"
+};
+
+const marcador = (clave: string, etiqueta: string): MarcadorDePlantilla => ({
+  clave,
+  etiqueta,
+  ejemplo: EJEMPLO_DE_VISTA_PREVIA[clave] ?? ""
+});
+
+const NOMBRE = marcador("nombre", "Nombre");
+const NOMBRE_COMPLETO = marcador("nombre_completo", "Nombre completo");
+const MUNICIPIO = marcador("municipio", "Municipio");
+const COLONIA = marcador("colonia", "Colonia");
+const RESUMEN = marcador("resumen", "Resumen");
+const ENLACE = marcador("enlace", "Enlace");
+
+/**
+ * Los marcadores que sirven en cada tipo de mensaje. Es la única lista: la usan la revisión al guardar
+ * (servidor), los botones que insertan marcadores (pantalla) y el motor que pasa esas variables.
+ */
+export const MARCADORES_POR_TIPO: Readonly<Record<TipoDeMensaje, ReadonlyArray<MarcadorDePlantilla>>> = {
+  campana: [NOMBRE, NOMBRE_COMPLETO, MUNICIPIO, COLONIA],
+  cumpleanos: [NOMBRE, NOMBRE_COMPLETO, MUNICIPIO, COLONIA],
+  fecha_conmemorativa: [NOMBRE, NOMBRE_COMPLETO, MUNICIPIO, COLONIA],
+  agenda_diaria: [NOMBRE, NOMBRE_COMPLETO, RESUMEN, ENLACE],
+  stock_bajo: [NOMBRE, NOMBRE_COMPLETO, MUNICIPIO, RESUMEN, ENLACE],
+  incidencias_rezagadas: [NOMBRE, NOMBRE_COMPLETO, RESUMEN, ENLACE]
+};
+
+const TODAS_LAS_CLAVES = new Set(Object.values(MARCADORES_POR_TIPO).flatMap((lista) => lista.map((m) => m.clave)));
+
+/** Clave de un marcador como se compara: sin mayúsculas, sin acentos y sin espacios a los lados. */
+const normalizarClave = (clave: string) => sinAcentos(clave);
+
+function distanciaDeEdicion(a: string, b: string): number {
+  const fila = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let diagonal = fila[0]!;
+    fila[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const arriba = fila[j]!;
+      fila[j] = Math.min(arriba + 1, fila[j - 1]! + 1, diagonal + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diagonal = arriba;
+    }
+  }
+  return fila[b.length]!;
+}
+
+function listaConY(partes: ReadonlyArray<string>): string {
+  if (partes.length <= 1) return partes.join("");
+  return `${partes.slice(0, -1).join(", ")} y ${partes[partes.length - 1]}`;
+}
+
+function puedesUsar(tipo: TipoDeMensaje): string {
+  return `Puedes usar: ${listaConY(MARCADORES_POR_TIPO[tipo].map((m) => `{{${m.clave}}}`))}.`;
+}
+
+/** «Usa {{x}}.» si lo escrito se parece a un marcador de este tipo; si no, la lista de los que sirven. */
+function sugerencia(escrito: string, tipo: TipoDeMensaje): string {
+  const permitidas = MARCADORES_POR_TIPO[tipo].map((m) => m.clave);
+  const clave = normalizarClave(escrito).replace(/[\s-]+/g, "_");
+  if (clave && permitidas.includes(clave)) return `Usa {{${clave}}}.`;
+  if (clave.length >= 3) {
+    let mejor: { clave: string; distancia: number } | null = null;
+    for (const p of permitidas) {
+      const distancia = Math.min(distanciaDeEdicion(clave, p), distanciaDeEdicion(clave.replace(/_/g, ""), p.replace(/_/g, "")));
+      if (!mejor || distancia < mejor.distancia) mejor = { clave: p, distancia };
+    }
+    if (mejor && mejor.distancia <= (mejor.clave.length >= 6 ? 2 : 1)) return `Usa {{${mejor.clave}}}.`;
+  }
+  return puedesUsar(tipo);
+}
+
+/**
+ * Revisa los marcadores de una plantilla antes de guardarla. Rechaza la llave sencilla (`{nombre}`),
+ * llaves sin cerrar o sin abrir, llaves de más y marcadores que no existen para ese tipo de mensaje
+ * (`{{apellido}}`, `{{nombre completo}}`, `{{colonia}}` en la agenda). Las mayúsculas y los acentos no
+ * importan: `{{Nombre}}` y `{{NOMBRE}}` valen. El error nombra el marcador tal como se escribió.
+ */
+export function revisarMarcadores(plantilla: string, tipo: TipoDeMensaje): { ok: true } | { ok: false; error: string } {
+  const permitidas = new Set(MARCADORES_POR_TIPO[tipo].map((m) => m.clave));
+  const piezas = /\{+[^{}]*\}+|\{+|\}+/g;
+  for (const m of plantilla.matchAll(piezas)) {
+    const pieza = m[0];
+    const inicio = m.index ?? 0;
+    const abre = /^\{*/.exec(pieza)?.[0].length ?? 0;
+    const cierra = /\}*$/.exec(pieza)?.[0].length ?? 0;
+    let dentro = pieza.slice(abre, pieza.length - cierra);
+    let mostrado = pieza;
+
+    if (abre === 2 && cierra === 2) {
+      const clave = normalizarClave(dentro);
+      if (!clave) {
+        return { ok: false, error: `Hay unas llaves vacías ${pieza}. Escribe dentro el dato que quieres, por ejemplo {{nombre}}.` };
+      }
+      if (permitidas.has(clave)) continue;
+      if (TODAS_LAS_CLAVES.has(clave)) {
+        return { ok: false, error: `En este mensaje no se puede usar ${pieza}. ${puedesUsar(tipo)}` };
+      }
+      return { ok: false, error: `El marcador ${pieza} no existe. ${sugerencia(dentro, tipo)}` };
+    }
+
+    // Llaves que no cierran o no abren: se enseña la palabra de junto para que se ubique el error.
+    if (cierra === 0) {
+      dentro = /^[ \t]*[\p{L}\p{N}_]*/u.exec(plantilla.slice(inicio + pieza.length))?.[0] ?? "";
+      mostrado = pieza + dentro;
+    } else if (abre === 0) {
+      dentro = /[\p{L}\p{N}_]*[ \t]*$/u.exec(plantilla.slice(0, inicio))?.[0] ?? "";
+      mostrado = dentro + pieza;
+    }
+    const pista = dentro.trim()
+      ? sugerencia(dentro, tipo)
+      : "Los datos de la persona van entre dos llaves, por ejemplo {{nombre}}; si no la necesitas, bórrala.";
+
+    if (abre === 1 && cierra === 1) return { ok: false, error: `El marcador ${mostrado} no existe. ${pista}` };
+    if (abre > 2 || cierra > 2) return { ok: false, error: `El marcador ${mostrado} tiene llaves de más. ${pista}` };
+    if (abre === 2) return { ok: false, error: `Al marcador ${mostrado} le falta cerrar con }}. ${pista}` };
+    if (cierra === 2) return { ok: false, error: `Al marcador ${mostrado} le falta abrir con {{. ${pista}` };
+    return { ok: false, error: `Hay una llave suelta en «${mostrado}». ${pista}` };
+  }
+  return { ok: true };
+}
+
+/**
+ * Limpia lo que deja un dato vacío: espacios dobles, espacio antes de un signo, coma pegada a ! ? .,
+ * paréntesis vacíos, «¡!» vacío y la coma con la que empezaba un renglón. Con todos los datos llenos,
+ * una plantilla bien escrita no cambia.
+ */
+function limpiarHuecos(texto: string): string {
+  return (
+    texto
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/\([ \t]*\)/g, "")
+      .replace(/¡[ \t]*!/g, "")
+      .replace(/¿[ \t]*\?/g, "")
+      .replace(/([¡¿])[ \t]*[,;][ \t]*/g, "$1")
+      .replace(/([¡¿])[ \t]+/g, "$1")
+      // El espacio antes de un signo se quita solo si el signo cierra la frase (no en «:)» ni «;)»).
+      .replace(/[ \t]+([,.!?;:])(?=[\s,.!?;:"'»”]|$)/g, "$1")
+      .replace(/,(?:[ \t]*,)+/g, ",")
+      .replace(/,(?=[!?.])/g, "")
+      .replace(/(?<!\.)\.\.(?!\.)/g, ".")
+      .replace(/^[ \t]*,[ \t]*(\p{Ll})?/gmu, (_m, letra: string | undefined) => (letra ? letra.toUpperCase() : ""))
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/^[ \t]+|[ \t]+$/gm, "")
+      .trim()
+  );
+}
+
+/**
+ * Arma el mensaje: reemplaza `{{nombre}}`, `{{nombre_completo}}`, `{{municipio}}`, `{{colonia}}`,
+ * `{{resumen}}` o `{{enlace}}` con su dato, sin importar mayúsculas ni acentos (`{{Nombre}}` vale), y
+ * nunca escribe «null» ni «undefined». Un marcador sin dato queda vacío y se limpia lo que deja
+ * («¡Hola, !» → «¡Hola!»).
+ */
 export function renderizarPlantilla(
   plantilla: string,
   variables: Readonly<Record<string, string | null | undefined>>
 ): string {
-  return plantilla.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, clave: string) => {
-    const val = variables[clave];
-    return typeof val === "string" && val.trim().length > 0 ? val.trim() : "";
-  }).replace(/[ \t]{2,}/g, " ").trim();
+  const datos = new Map<string, string>();
+  for (const [clave, valor] of Object.entries(variables)) {
+    if (typeof valor === "string") datos.set(normalizarClave(clave), valor.trim().replace(/[ \t]{2,}/g, " "));
+  }
+  const armado = plantilla.replace(/\{\{\s*([\p{L}\p{N}_]+)\s*\}\}/gu, (_m, clave: string) => datos.get(normalizarClave(clave)) ?? "");
+  return limpiarHuecos(armado);
+}
+
+/** El {{resumen}} de la agenda de la mañana, como lo arma el motor. */
+export function resumenDeAgenda(vencidas: number, proximas: number): string {
+  return `${vencidas} actividad(es) vencida(s) y ${proximas} próxima(s) en las siguientes 24 h`;
+}
+
+/** El {{resumen}} del aviso de Logística por agotarse, como lo arma el motor. */
+export function resumenDeStock(articulo: { nombre: string; bodega: string; cantidad: number; minimo: number | null }): string {
+  return `${articulo.nombre} en ${articulo.bodega} tiene ${articulo.cantidad} unidad(es) (mínimo ${articulo.minimo})`;
+}
+
+/**
+ * Los datos de ejemplo de cada tipo: la agenda y Logística enseñan un resumen y un enlace como los que de
+ * verdad mandan (no «2 visitas para hoy» en un aviso de bodega).
+ */
+function ejemploDelTipo(tipo: TipoDeMensaje): Readonly<Record<string, string>> {
+  if (tipo === "agenda_diaria") return { ...EJEMPLO_DE_VISTA_PREVIA, resumen: resumenDeAgenda(1, 2), enlace: "https://…/equipo" };
+  if (tipo === "stock_bajo") {
+    return {
+      ...EJEMPLO_DE_VISTA_PREVIA,
+      resumen: resumenDeStock({ nombre: "Despensa", bodega: "Bodega Centro", cantidad: 3, minimo: 5 }),
+      enlace: "https://…/logistica"
+    };
+  }
+  return EJEMPLO_DE_VISTA_PREVIA;
+}
+
+/** Cómo le llegaría la plantilla a una persona de ejemplo (María, de la colonia Centro en Tonalá). */
+export function vistaPrevia(plantilla: string, tipo: TipoDeMensaje = "campana"): string {
+  return renderizarPlantilla(plantilla, ejemploDelTipo(tipo));
+}
+
+/** ¿La plantilla usa ese marcador? Con la misma regla que `renderizarPlantilla` (`{{Colonia}}` cuenta). */
+export function usaMarcador(plantilla: string, clave: string): boolean {
+  const buscada = normalizarClave(clave);
+  for (const m of plantilla.matchAll(/\{\{\s*([\p{L}\p{N}_]+)\s*\}\}/gu)) {
+    if (normalizarClave(m[1] ?? "") === buscada) return true;
+  }
+  return false;
+}
+
+/** Los datos que a veces faltan en la ficha: sin ellos la frase queda distinta («vecina de.»). */
+const DATOS_QUE_PUEDEN_FALTAR = ["colonia", "municipio"] as const;
+
+/**
+ * Cómo le llega la plantilla a quien no tiene colonia o municipio registrados (los dos vacíos, si la
+ * plantilla usa los dos), o `null` si no usa ninguno o el texto sale igual. `faltan` dice cuáles se vaciaron.
+ */
+export function vistaPreviaSinDatos(
+  plantilla: string,
+  tipo: TipoDeMensaje = "campana"
+): { faltan: Array<(typeof DATOS_QUE_PUEDEN_FALTAR)[number]>; texto: string } | null {
+  const permitidas = new Set(MARCADORES_POR_TIPO[tipo].map((m) => m.clave));
+  const faltan = DATOS_QUE_PUEDEN_FALTAR.filter((clave) => permitidas.has(clave) && usaMarcador(plantilla, clave));
+  if (!faltan.length) return null;
+  const ejemplo = ejemploDelTipo(tipo);
+  const texto = renderizarPlantilla(plantilla, { ...ejemplo, ...Object.fromEntries(faltan.map((clave) => [clave, ""])) });
+  return texto === renderizarPlantilla(plantilla, ejemplo) ? null : { faltan, texto };
+}
+
+// -----------------------------------------------------------------------------
+// Datos de la persona tal como deben ir en un mensaje
+// -----------------------------------------------------------------------------
+
+const TITULOS_DE_CORTESIA = new Set([
+  "lic", "licenciado", "licenciada", "ing", "ingeniero", "ingeniera", "dr", "dra", "doctor", "doctora",
+  "mtro", "mtra", "maestro", "maestra", "prof", "profa", "profesor", "profesora", "arq", "c", "sr", "sra",
+  "srta", "don", "dona"
+]);
+
+/** Abreviaturas de nombre de pila que no se entienden solas («Ma.», «Fco.», «J.»). */
+const ABREVIATURAS_DE_NOMBRE = new Set(["ma", "mª", "fco", "gpe", "fdo"]);
+const UNIONES_DE_NOMBRE = new Set(["de", "del", "la", "las", "los"]);
+
+const palabraSinPunto = (palabra: string) => sinAcentos(palabra).replace(/\.+$/, "");
+const sinPuntoFinal = (texto: string) => texto.replace(/\.{2,}/g, ".").replace(/[\s.,;:]+$/, "");
+
+/**
+ * El nombre de pila para saludar a alguien del equipo desde el nombre completo de su cuenta: brinca
+ * títulos («Lic.», «Ing.», «Dra.», «Sr.»…), une abreviaturas con la palabra que sigue («Ma. Guadalupe»,
+ * «J. Jesús») y nunca termina en punto. «José Luis Hernández» → «José» (el nombre completo va en
+ * `{{nombre_completo}}`). Respeta mayúsculas y acentos tal como están en la cuenta.
+ */
+export function nombreParaSaludo(nombreDeCuenta: string): string {
+  const limpio = (nombreDeCuenta ?? "").replace(/\.(?=\p{L})/gu, ". ").replace(/\s+/g, " ").trim();
+  if (!limpio) return "";
+  const palabras = limpio.split(" ");
+  let i = 0;
+  while (i < palabras.length && TITULOS_DE_CORTESIA.has(palabraSinPunto(palabras[i]!))) i++;
+  if (i >= palabras.length) return sinPuntoFinal(limpio);
+
+  const primera = palabras[i]!;
+  const clave = palabraSinPunto(primera);
+  const esAbreviatura = ABREVIATURAS_DE_NOMBRE.has(clave) || /^\p{L}$/u.test(clave);
+  if (!esAbreviatura) return sinPuntoFinal(primera);
+
+  const nombre = [primera];
+  let j = i + 1;
+  while (j < palabras.length && UNIONES_DE_NOMBRE.has(palabraSinPunto(palabras[j]!))) nombre.push(palabras[j++]!);
+  if (j < palabras.length) nombre.push(palabras[j]!);
+  else while (nombre.length > 1 && UNIONES_DE_NOMBRE.has(palabraSinPunto(nombre[nombre.length - 1]!))) nombre.pop();
+  return sinPuntoFinal(nombre.join(" "));
+}
+
+/**
+ * Rellenos que se guardan cuando no se supo la colonia: en un mensaje valen lo mismo que nada. Se suma a
+ * los del importador (`esValorDeRelleno`: «S/N», «Ninguno», «No tiene»…), porque el alta a mano, el
+ * registro por QR y el bot guardan lo que se escribió.
+ */
+const COLONIAS_DE_RELLENO = new Set([
+  "por identificar", "sin colonia", "desconocida", "desconocido", "n/a", "na", "s/c", "sin dato", "sin datos", "ninguna",
+  "no aplica", "sin nombre", "null", "undefined", "no se"
+]);
+
+/** La colonia como va en un mensaje: vacía si no hay o si es un relleno («Por identificar», «S/N», «-»…). */
+export function coloniaParaMensaje(colonia: string | null | undefined): string {
+  const texto = (colonia ?? "").replace(/\s+/g, " ").trim();
+  if (!texto) return "";
+  // «Por identificar.» y «Ninguno!» son el mismo relleno.
+  const clave = sinAcentos(texto).replace(/[\s.,;:!¡?¿]+$/u, "");
+  if (COLONIAS_DE_RELLENO.has(clave) || esValorDeRelleno(clave)) return "";
+  if (!/[\p{L}\p{N}]/u.test(clave) || /^0+$/.test(clave)) return "";
+  return texto;
+}
+
+/** El municipio como va en un mensaje: vacío si no hay o si es el «General (estatal)» de quien no tiene uno. */
+export function municipioParaMensaje(nombre: string | null | undefined, tipoDeMunicipio?: string | null): string {
+  const texto = (nombre ?? "").replace(/\s+/g, " ").trim();
+  if (!texto) return "";
+  if (tipoDeMunicipio && sinAcentos(tipoDeMunicipio) === "general") return "";
+  if (/^general(?![\p{L}\p{N}])/u.test(sinAcentos(texto))) return "";
+  return texto;
+}
+
+const CORREO_EN_TEXTO = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i;
+
+// Frases de relleno que la gente escribe junto a su nombre y su correo («Hola, mi nombre es…»).
+const FRASES_DE_RELLENO = new RegExp(
+  `(?<![\\p{L}\\p{N}])(?:${[
+    "(?:y\\s+)?(?:mi\\s+)?(?:correo(?:\\s+electr[oó]nico)?|e-?mail|mail)(?:\\s+es)?",
+    "mi\\s+nombre\\s+completo\\s+es",
+    "mi\\s+nombre\\s+es",
+    "me\\s+llamo",
+    "mi\\s+nombre",
+    "nombre\\s+completo",
+    "nombre",
+    "soy",
+    "buenas\\s+tardes",
+    "buenas\\s+noches",
+    "buenos\\s+d[ií]as",
+    "buen\\s+d[ií]a",
+    "buenas",
+    "hola",
+    "qu[eé]\\s+tal",
+    // Despedidas: las más largas primero, para que no quede «muchas» suelto.
+    "de\\s+antemano\\s+gracias",
+    "muchas\\s+gracias",
+    "gracias",
+    "saludos",
+    "bendiciones",
+    "atentamente",
+    "atte",
+    "quedo\\s+atent[oa]"
+  ].join("|")})(?![\\p{L}\\p{N}])`,
+  "giu"
+);
+
+// El teléfono que a veces se escribe junto («cel 33 1234 5678», «Tel.: 3312345678»), con su etiqueta.
+const TELEFONO_CON_ETIQUETA =
+  /(?<![\p{L}\p{N}])(?:cel(?:ular)?|tel(?:[eé]fono)?|whats(?:app)?|n[uú]m(?:ero)?)(?![\p{L}])\.?:?\s*[\d\s()+-]{7,}/giu;
+// Cualquier otra tira de números que parezca teléfono (7 dígitos o más).
+const NUMERO_LARGO = /\+?\d[\d\s()-]{5,}\d/g;
+// Emojis, con sus tonos de piel y uniones. No se usa \p{Emoji}, que también incluye los dígitos, # y *.
+const EMOJIS = /\p{Extended_Pictographic}|\p{Emoji_Modifier}|\u200d|\ufe0f/gu;
+
+/**
+ * Separa el nombre y el correo de un mensaje libre («Mi nombre es Carlos Ruiz y mi correo es
+ * Carlos@gmail.com»). Quita el correo tal como vino (con mayúsculas o no) y lo devuelve en minúsculas;
+ * quita saludos, despedidas («gracias», «saludos»), el teléfono, emojis, frases de relleno, signos sueltos
+ * y espacios dobles. Si no hay correo, `correo` es "".
+ */
+export function separarNombreYCorreo(texto: string): { nombre: string; correo: string } {
+  const original = texto ?? "";
+  const hallado = CORREO_EN_TEXTO.exec(original)?.[0] ?? "";
+  const sinCorreo = hallado ? original.split(hallado).join(" ") : original;
+  const nombre = sinCorreo
+    .replace(EMOJIS, " ")
+    .replace(TELEFONO_CON_ETIQUETA, " ")
+    .replace(NUMERO_LARGO, (tira) => ((tira.match(/\d/g)?.length ?? 0) >= 7 ? " " : tira))
+    .replace(/\s+/g, " ")
+    .replace(FRASES_DE_RELLENO, " ")
+    .replace(/[,;:!?¡¿"“”«»()<>[\]{}*_|\\/#$%&=+~^`]+/g, " ")
+    .replace(/(^|\s)[.'\-–—]+(?=\s|$)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[.'\-–—]+|[.'\-–—]+$/g, "")
+    .replace(/^(?:y\s+)+|(?:\s+y)+$/giu, "")
+    .trim();
+  return { nombre, correo: hallado.toLowerCase() };
+}
+
+/** ¿Sirve como nombre de una cuenta? Dos palabras o más, sin «@» ni números, de 3 a 120 caracteres. */
+export function nombreDeSolicitudValido(nombre: string): boolean {
+  const texto = (nombre ?? "").replace(/\s+/g, " ").trim();
+  if (texto.length < 3 || texto.length > 120 || texto.includes("@") || /\p{N}/u.test(texto)) return false;
+  return texto.split(" ").filter((p) => /\p{L}/u.test(p)).length >= 2;
+}
+
+// -----------------------------------------------------------------------------
+// Validadores de reglas y campañas
+// -----------------------------------------------------------------------------
+
+/** De noche no sale lo masivo: una regla solo puede programarse de 8 a 20 h (hora de Jalisco). */
+export const HORA_MINIMA_DE_ENVIO = 8;
+export const HORA_MAXIMA_DE_ENVIO = 20;
+
+/** Cuántos ciudadanos, como mucho, recibe una campaña. */
+export const TOPE_DE_CAMPANA = 5000;
+
+export function horaDeEnvioValida(hora: unknown): boolean {
+  return typeof hora === "number" && Number.isInteger(hora) && hora >= HORA_MINIMA_DE_ENVIO && hora <= HORA_MAXIMA_DE_ENVIO;
+}
+
+const DIAS_POR_MES = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+/** ¿Existe ese día en ese mes? El 29 de febrero vale (sale solo en años bisiestos). */
+export function fechaConmemorativaValida(dia: unknown, mes: unknown): boolean {
+  if (typeof dia !== "number" || typeof mes !== "number") return false;
+  if (!Number.isInteger(dia) || !Number.isInteger(mes) || mes < 1 || mes > 12) return false;
+  return dia >= 1 && dia <= DIAS_POR_MES[mes - 1]!;
 }
 
 // -----------------------------------------------------------------------------

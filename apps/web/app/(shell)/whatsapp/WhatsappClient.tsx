@@ -2,60 +2,18 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import {
-  Bell,
-  Bot,
-  CheckCircle,
-  Loader2,
-  Megaphone,
-  MessageCircle,
-  Pause,
-  Play,
-  QrCode,
-  RefreshCw,
-  Search,
-  Send,
-  Sparkles,
-  Wifi,
-  WifiOff,
-  XCircle
-} from "lucide-react";
+import { Bot, CheckCircle, Loader2, MessageCircle, Pause, Play, QrCode, Search, Send, Sparkles, Wifi, WifiOff } from "lucide-react";
 
 import { avisar } from "@/lib/avisos";
-import { MUNICIPIOS_JALISCO } from "@/lib/municipios-jalisco";
 import type { ConversacionListaItem, ResumenCuentaWhatsapp } from "@/lib/whatsapp-servicio";
 
 import { PasosConexion } from "./PasosConexion";
+import { PestanaCampanas, type CampanaItem } from "./PestanaCampanas";
+import { PestanaReglas, type ReglaItem } from "./PestanaReglas";
 
 type TabKey = "conversaciones" | "campanas" | "reglas" | "conexion";
 
 type CuentaConQr = ResumenCuentaWhatsapp & { qrDataUrl?: string | null };
-
-type CampanaItem = {
-  id: string;
-  name: string;
-  kind: string;
-  status: string;
-  messageTemplate: string;
-  totalTargeted: number;
-  totalSent: number;
-  totalFailed: number;
-  municipalityName: string | null;
-  createdAt: string;
-};
-
-type ReglaItem = {
-  id: string;
-  kind: string;
-  name: string;
-  messageTemplate: string;
-  month: number | null;
-  day: number | null;
-  sendHour: number;
-  enabled: boolean;
-  municipalityId: string | null;
-  municipalityName: string | null;
-};
 
 type HiloRespuesta = {
   conversacion: {
@@ -90,14 +48,6 @@ const ETIQUETA_ESTADO_CUENTA: Record<string, string> = {
   error: "Error de conexión"
 };
 
-const ETIQUETA_TIPO_REGLA: Record<string, string> = {
-  cumpleanos: "Cumpleaños",
-  fecha_conmemorativa: "Fecha conmemorativa",
-  agenda_diaria: "Agenda matutina",
-  stock_bajo: "Logística por agotarse",
-  incidencias_rezagadas: "Incidencias +7 días"
-};
-
 export default function WhatsappClient({
   esAdmin,
   esMaestro,
@@ -107,7 +57,9 @@ export default function WhatsappClient({
   conversacionesIniciales,
   cuentaInicial,
   campanasIniciales,
-  reglasIniciales
+  reglasIniciales,
+  limiteDiario,
+  puedeCrearReglas
 }: {
   esAdmin: boolean;
   esMaestro: boolean;
@@ -118,6 +70,10 @@ export default function WhatsappClient({
   cuentaInicial: ResumenCuentaWhatsapp | null;
   campanasIniciales: CampanaItem[];
   reglasIniciales: ReglaItem[];
+  /** Mensajes masivos por día que manda la línea: para decir cuánto tarda una campaña. */
+  limiteDiario: number;
+  /** Maestro, o administración con municipio: quien no tiene municipio no da de alta fechas (F2). */
+  puedeCrearReglas: boolean;
 }) {
   const tabPorDefecto: TabKey =
     tabInicial === "conexion" && esMaestro
@@ -151,26 +107,6 @@ export default function WhatsappClient({
   const [simTexto, setSimTexto] = useState("");
   const [simCargando, setSimCargando] = useState(false);
   const [simResultado, setSimResultado] = useState<{ respuesta: string | null; intencion: string | null; fuente: string | null } | null>(null);
-
-  // --- Campañas (solo admin) ---
-  const [campanas, setCampanas] = useState<CampanaItem[]>(campanasIniciales);
-  const [campNombre, setCampNombre] = useState("");
-  const [campTipo, setCampTipo] = useState<"conmemorativo" | "difusion" | "alerta">("conmemorativo");
-  const [campMensaje, setCampMensaje] = useState("¡Hola, {{nombre}}! Te saludamos desde Jalisco OS. (Responde BAJA si no deseas recibir estos avisos.)");
-  const [campMunicipio, setCampMunicipio] = useState(esMaestro ? "" : municipioUsuario ?? "");
-  const [campMilitancia, setCampMilitancia] = useState("todas");
-  const [campSoloOptIn, setCampSoloOptIn] = useState(false);
-  const [campPreview, setCampPreview] = useState<number | null>(null);
-  const [guardandoCamp, setGuardandoCamp] = useState(false);
-
-  // --- Reglas automáticas (solo admin) ---
-  const [reglas, setReglas] = useState<ReglaItem[]>(reglasIniciales);
-  const [nuevaReglaNombre, setNuevaReglaNombre] = useState("");
-  const [nuevaReglaMes, setNuevaReglaMes] = useState("5");
-  const [nuevaReglaDia, setNuevaReglaDia] = useState("10");
-  const [nuevaReglaHora, setNuevaReglaHora] = useState("9");
-  const [nuevaReglaTexto, setNuevaReglaTexto] = useState("¡Hola, {{nombre}}! Te deseamos un gran día desde Jalisco OS.");
-  const [guardandoRegla, setGuardandoRegla] = useState(false);
 
   const finChatRef = useRef<HTMLDivElement>(null);
 
@@ -216,24 +152,6 @@ export default function WhatsappClient({
       /* sin señal */
     }
   }, [esMaestro]);
-
-  const cargarCampanas = useCallback(async () => {
-    if (!esAdmin) return;
-    const r = await fetch("/api/whatsapp/campanas");
-    if (r.ok) {
-      const d = (await r.json()) as { items: CampanaItem[] };
-      setCampanas(d.items);
-    }
-  }, [esAdmin]);
-
-  const cargarReglas = useCallback(async () => {
-    if (!esAdmin) return;
-    const r = await fetch("/api/whatsapp/reglas");
-    if (r.ok) {
-      const d = (await r.json()) as { items: ReglaItem[] };
-      setReglas(d.items);
-    }
-  }, [esAdmin]);
 
   useEffect(() => {
     if (convActivaId) void cargarHilo(convActivaId);
@@ -338,118 +256,6 @@ export default function WhatsappClient({
       void cargarConversaciones();
     } finally {
       setSimCargando(false);
-    }
-  }
-
-  async function handlePrevisualizarCampana() {
-    const r = await fetch("/api/whatsapp/campanas", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        previewOnly: true,
-        segmentFilters: {
-          municipio: campMunicipio || undefined,
-          militancia: campMilitancia,
-          soloConOptIn: campSoloOptIn
-        }
-      })
-    });
-    if (r.ok) {
-      const d = (await r.json()) as { totalElegibles: number };
-      setCampPreview(d.totalElegibles);
-    }
-  }
-
-  async function handleCrearCampana(e: React.FormEvent) {
-    e.preventDefault();
-    setGuardandoCamp(true);
-    try {
-      const r = await fetch("/api/whatsapp/campanas", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: campNombre,
-          kind: campTipo,
-          messageTemplate: campMensaje,
-          segmentFilters: {
-            municipio: campMunicipio || undefined,
-            militancia: campMilitancia,
-            soloConOptIn: campSoloOptIn
-          },
-          clientRequestId: crypto.randomUUID()
-        })
-      });
-      const d = (await r.json()) as { message?: string; totalTargeted?: number };
-      if (!r.ok) {
-        avisar(d.message || "No se pudo crear la campaña.", "error");
-        return;
-      }
-      setCampNombre("");
-      setCampPreview(null);
-      avisar(`Borrador creado para ${d.totalTargeted ?? 0} ciudadano(s). Revísalo y pulsa «Aprobar y enviar».`, "exito");
-      await cargarCampanas();
-    } finally {
-      setGuardandoCamp(false);
-    }
-  }
-
-  async function handleAccionCampana(id: string, accion: "aprobar" | "pausar" | "cancelar") {
-    const r = await fetch(`/api/whatsapp/campanas/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ accion })
-    });
-    const d = (await r.json()) as { message?: string; encolados?: number };
-    if (!r.ok) {
-      avisar(d.message || "No se pudo actualizar la campaña.", "error");
-      return;
-    }
-    avisar(
-      accion === "aprobar" ? `Campaña aprobada: ${d.encolados ?? 0} mensajes en cola (envío pausado anti-bloqueo).` : "Campaña detenida.",
-      "exito"
-    );
-    await cargarCampanas();
-  }
-
-  async function handleToggleRegla(regla: ReglaItem) {
-    const r = await fetch("/api/whatsapp/reglas", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: regla.id, enabled: !regla.enabled })
-    });
-    if (r.ok) {
-      setReglas((prev) => prev.map((x) => (x.id === regla.id ? { ...x, enabled: !x.enabled } : x)));
-      avisar(!regla.enabled ? `Activada: ${regla.name}` : `Pausada: ${regla.name}`, "info");
-    }
-  }
-
-  async function handleCrearReglaConmemorativa(e: React.FormEvent) {
-    e.preventDefault();
-    setGuardandoRegla(true);
-    try {
-      const r = await fetch("/api/whatsapp/reglas", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind: "fecha_conmemorativa",
-          name: nuevaReglaNombre,
-          month: Number(nuevaReglaMes),
-          day: Number(nuevaReglaDia),
-          sendHour: Number(nuevaReglaHora),
-          messageTemplate: nuevaReglaTexto,
-          enabled: true
-        })
-      });
-      const d = (await r.json()) as { message?: string };
-      if (!r.ok) {
-        avisar(d.message || "No se pudo guardar la fecha conmemorativa.", "error");
-        return;
-      }
-      setNuevaReglaNombre("");
-      avisar("Fecha conmemorativa agregada.", "exito");
-      await cargarReglas();
-    } finally {
-      setGuardandoRegla(false);
     }
   }
 
@@ -571,7 +377,7 @@ export default function WhatsappClient({
                       setFiltroTipo(t);
                       setTimeout(() => void cargarConversaciones(), 0);
                     }}
-                    className={`min-h-[36px] px-3 rounded-full text-xs font-bold cursor-pointer ${
+                    className={`min-h-[44px] px-3 rounded-full text-xs font-bold cursor-pointer ${
                       filtroTipo === t ? "bg-slate-900 text-white" : "bg-gray-100 text-gray-700 hover:bg-gray-200"
                     }`}
                   >
@@ -584,7 +390,7 @@ export default function WhatsappClient({
                     setSoloNoLeidas((v) => !v);
                     setTimeout(() => void cargarConversaciones(), 0);
                   }}
-                  className={`min-h-[36px] px-3 rounded-full text-xs font-bold cursor-pointer ${
+                  className={`min-h-[44px] px-3 rounded-full text-xs font-bold cursor-pointer ${
                     soloNoLeidas ? "bg-emerald-600 text-white" : "bg-gray-100 text-gray-700 hover:bg-gray-200"
                   }`}
                 >
@@ -678,7 +484,7 @@ export default function WhatsappClient({
                   <button
                     type="button"
                     onClick={handleAlternarPausaIA}
-                    className={`min-h-[40px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer border ${
+                    className={`min-h-[44px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer border ${
                       hilo.conversacion.aiPaused
                         ? "bg-amber-50 text-amber-900 border-amber-200"
                         : "bg-white text-gray-700 border-gray-200 hover:bg-gray-100"
@@ -760,336 +566,21 @@ export default function WhatsappClient({
       {/* TAB 2: CAMPAÑAS Y CONMEMORATIVOS (SOLO ADMIN) */}
       {esAdmin && (
         <div role="tabpanel" aria-labelledby="wa-tab-campanas" hidden={tab !== "campanas"}>
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <form onSubmit={handleCrearCampana} className="lg:col-span-5 bg-white rounded-3xl border border-gray-200 p-5 shadow-sm space-y-4">
-              <div className="flex items-center gap-2">
-                <Megaphone size={18} className="text-emerald-600" aria-hidden="true" />
-                <h2 className="font-black text-base text-gray-900">Nueva campaña o conmemorativo</h2>
-              </div>
-
-              <div>
-                <label htmlFor="camp-nombre" className="block text-xs font-bold text-gray-700 mb-1">
-                  Nombre de la campaña *
-                </label>
-                <input
-                  id="camp-nombre"
-                  name="name"
-                  required
-                  value={campNombre}
-                  onChange={(e) => setCampNombre(e.target.value)}
-                  placeholder="Ej. Felicitación Día de las Madres"
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-gray-200 text-sm"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="camp-tipo" className="block text-xs font-bold text-gray-700 mb-1">
-                    Tipo
-                  </label>
-                  <select
-                    id="camp-tipo"
-                    name="kind"
-                    value={campTipo}
-                    onChange={(e) => setCampTipo(e.target.value as "conmemorativo" | "difusion" | "alerta")}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-gray-200 text-sm bg-white"
-                  >
-                    <option value="conmemorativo">Conmemorativo</option>
-                    <option value="difusion">Aviso / Difusión</option>
-                    <option value="alerta">Alerta comunitaria</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label htmlFor="camp-militancia" className="block text-xs font-bold text-gray-700 mb-1">
-                    Militancia
-                  </label>
-                  <select
-                    id="camp-militancia"
-                    name="militancia"
-                    value={campMilitancia}
-                    onChange={(e) => setCampMilitancia(e.target.value)}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-gray-200 text-sm bg-white"
-                  >
-                    <option value="todas">Todos los ciudadanos</option>
-                    <option value="confirmada">PAN Confirmada</option>
-                    <option value="declarada">PAN Declarada</option>
-                  </select>
-                </div>
-              </div>
-
-              {esMaestro && (
-                <div>
-                  <label htmlFor="camp-municipio" className="block text-xs font-bold text-gray-700 mb-1">
-                    Municipio (vacío = todos)
-                  </label>
-                  <select
-                    id="camp-municipio"
-                    name="municipio"
-                    value={campMunicipio}
-                    onChange={(e) => setCampMunicipio(e.target.value)}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-gray-200 text-sm bg-white"
-                  >
-                    <option value="">Todos los municipios</option>
-                    {MUNICIPIOS_JALISCO.map((m) => (
-                      <option key={m.name} value={m.name}>
-                        {m.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div className="flex items-center gap-2">
-                <input
-                  id="camp-optin"
-                  name="soloConOptIn"
-                  type="checkbox"
-                  checked={campSoloOptIn}
-                  onChange={(e) => setCampSoloOptIn(e.target.checked)}
-                  className="w-5 h-5 accent-emerald-600"
-                />
-                <label htmlFor="camp-optin" className="text-xs font-semibold text-gray-700">
-                  Enviar solo a quienes ya autorizaron WhatsApp explícitamente
-                </label>
-              </div>
-
-              <div>
-                <label htmlFor="camp-mensaje" className="block text-xs font-bold text-gray-700 mb-1">
-                  Mensaje * <span className="font-normal text-gray-500">(usa {"{{nombre}}"}, {"{{municipio}}"}, {"{{colonia}}"})</span>
-                </label>
-                <textarea
-                  id="camp-mensaje"
-                  name="messageTemplate"
-                  rows={4}
-                  required
-                  value={campMensaje}
-                  onChange={(e) => setCampMensaje(e.target.value)}
-                  className="w-full p-3 rounded-xl border border-gray-200 text-sm"
-                />
-              </div>
-
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={handlePrevisualizarCampana}
-                  className="min-h-[44px] px-4 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 text-xs font-extrabold text-gray-800 cursor-pointer"
-                >
-                  Calcular destinatarios
-                </button>
-                <button
-                  type="submit"
-                  disabled={guardandoCamp}
-                  className="flex-1 min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
-                >
-                  {guardandoCamp ? "Guardando…" : "Guardar borrador"}
-                </button>
-              </div>
-
-              {campPreview !== null && (
-                <p role="status" className="text-xs font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
-                  Llegaría a <strong>{campPreview.toLocaleString("es-MX")}</strong> ciudadano(s) activos con teléfono (excluyendo bajas).
-                </p>
-              )}
-            </form>
-
-            <div className="lg:col-span-7 bg-white rounded-3xl border border-gray-200 p-5 shadow-sm space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="font-black text-base text-gray-900">Campañas recientes</h2>
-                <button
-                  type="button"
-                  onClick={() => void cargarCampanas()}
-                  className="min-h-[40px] px-3 rounded-xl border border-gray-200 text-xs font-bold text-gray-700 inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RefreshCw size={14} aria-hidden="true" /> Actualizar
-                </button>
-              </div>
-
-              {campanas.length === 0 ? (
-                <p className="text-sm text-gray-500 py-8 text-center">Aún no hay campañas creadas.</p>
-              ) : (
-                <div className="space-y-3">
-                  {campanas.map((c) => (
-                    <div key={c.id} className="p-4 rounded-2xl border border-gray-200 bg-slate-50/50 space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <p className="font-extrabold text-sm text-gray-900">{c.name}</p>
-                          <p className="text-[11px] text-gray-500">
-                            {c.municipalityName || "Estatal"} · {c.totalSent}/{c.totalTargeted} enviados
-                            {c.totalFailed > 0 ? ` · ${c.totalFailed} fallidos` : ""}
-                          </p>
-                        </div>
-                        <span className="px-2.5 py-1 rounded-full text-[11px] font-black uppercase bg-white border border-gray-200 text-gray-800">
-                          {c.status}
-                        </span>
-                      </div>
-                      <p className="text-xs text-gray-700 line-clamp-2">{c.messageTemplate}</p>
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        {(c.status === "borrador" || c.status === "pausada") && (
-                          <button
-                            type="button"
-                            onClick={() => void handleAccionCampana(c.id, "aprobar")}
-                            className="min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <CheckCircle size={14} aria-hidden="true" /> Aprobar y enviar
-                          </button>
-                        )}
-                        {c.status === "enviando" && (
-                          <button
-                            type="button"
-                            onClick={() => void handleAccionCampana(c.id, "pausar")}
-                            className="min-h-[40px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Pause size={14} aria-hidden="true" /> Pausar envío
-                          </button>
-                        )}
-                        {c.status !== "completada" && c.status !== "cancelada" && (
-                          <button
-                            type="button"
-                            onClick={() => void handleAccionCampana(c.id, "cancelar")}
-                            className="min-h-[40px] px-3.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <XCircle size={14} aria-hidden="true" /> Cancelar
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
+          <PestanaCampanas
+            campanasIniciales={campanasIniciales}
+            esMaestro={esMaestro}
+            municipioUsuario={municipioUsuario}
+            limiteDiario={limiteDiario}
+            // Lo mismo que para las reglas: sin municipio, una campaña saldría «estatal» (U1).
+            puedeCrearCampanas={puedeCrearReglas}
+          />
         </div>
       )}
 
       {/* TAB 3: REGLAS AUTOMÁTICAS (CUMPLEAÑOS, CONMEMORATIVOS, ALERTAS) */}
       {esAdmin && (
         <div role="tabpanel" aria-labelledby="wa-tab-reglas" hidden={tab !== "reglas"}>
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <div className="lg:col-span-7 bg-white rounded-3xl border border-gray-200 p-5 shadow-sm space-y-3">
-              <div className="flex items-center gap-2">
-                <Bell size={18} className="text-indigo-600" aria-hidden="true" />
-                <h2 className="font-black text-base text-gray-900">Automatizaciones programadas (hora Jalisco)</h2>
-              </div>
-              <p className="text-xs text-gray-500">
-                El worker revisa cada minuto estas reglas y envía sin duplicar (1 vez por año en cumpleaños y conmemorativos).
-              </p>
-
-              <div className="space-y-3">
-                {reglas.map((r) => (
-                  <div key={r.id} className="p-4 rounded-2xl border border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-extrabold text-sm text-gray-900">{r.name}</span>
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700">
-                          {ETIQUETA_TIPO_REGLA[r.kind] ?? r.kind}
-                        </span>
-                        <span className="text-[11px] text-gray-500">
-                          {r.day && r.month ? `${r.day}/${r.month} · ` : ""}
-                          {String(r.sendHour).padStart(2, "0")}:00 h
-                        </span>
-                      </div>
-                      <p className="text-xs text-gray-600">{r.messageTemplate}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleRegla(r)}
-                      className={`shrink-0 min-h-[44px] px-4 rounded-xl text-xs font-extrabold cursor-pointer ${
-                        r.enabled
-                          ? "bg-emerald-600 text-white hover:bg-emerald-700"
-                          : "bg-gray-100 text-gray-700 hover:bg-gray-200"
-                      }`}
-                    >
-                      {r.enabled ? "Activa" : "Pausada"}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <form onSubmit={handleCrearReglaConmemorativa} className="lg:col-span-5 bg-white rounded-3xl border border-gray-200 p-5 shadow-sm space-y-4">
-              <h2 className="font-black text-base text-gray-900">Agregar fecha conmemorativa</h2>
-              <div>
-                <label htmlFor="regla-nombre" className="block text-xs font-bold text-gray-700 mb-1">
-                  Nombre de la fecha *
-                </label>
-                <input
-                  id="regla-nombre"
-                  name="name"
-                  required
-                  value={nuevaReglaNombre}
-                  onChange={(e) => setNuevaReglaNombre(e.target.value)}
-                  placeholder="Ej. Día del Maestro"
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-gray-200 text-sm"
-                />
-              </div>
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label htmlFor="regla-dia" className="block text-xs font-bold text-gray-700 mb-1">
-                    Día
-                  </label>
-                  <input
-                    id="regla-dia"
-                    name="day"
-                    type="text"
-                    inputMode="numeric"
-                    value={nuevaReglaDia}
-                    onChange={(e) => setNuevaReglaDia(e.target.value.replace(/\D/g, ""))}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-gray-200 text-sm"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="regla-mes" className="block text-xs font-bold text-gray-700 mb-1">
-                    Mes (1-12)
-                  </label>
-                  <input
-                    id="regla-mes"
-                    name="month"
-                    type="text"
-                    inputMode="numeric"
-                    value={nuevaReglaMes}
-                    onChange={(e) => setNuevaReglaMes(e.target.value.replace(/\D/g, ""))}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-gray-200 text-sm"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="regla-hora" className="block text-xs font-bold text-gray-700 mb-1">
-                    Hora (0-23)
-                  </label>
-                  <input
-                    id="regla-hora"
-                    name="sendHour"
-                    type="text"
-                    inputMode="numeric"
-                    value={nuevaReglaHora}
-                    onChange={(e) => setNuevaReglaHora(e.target.value.replace(/\D/g, ""))}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-gray-200 text-sm"
-                  />
-                </div>
-              </div>
-              <div>
-                <label htmlFor="regla-texto" className="block text-xs font-bold text-gray-700 mb-1">
-                  Mensaje *
-                </label>
-                <textarea
-                  id="regla-texto"
-                  name="messageTemplate"
-                  rows={3}
-                  required
-                  value={nuevaReglaTexto}
-                  onChange={(e) => setNuevaReglaTexto(e.target.value)}
-                  className="w-full p-3 rounded-xl border border-gray-200 text-sm"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={guardandoRegla}
-                className="w-full min-h-[44px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
-              >
-                {guardandoRegla ? "Guardando…" : "Agregar fecha automática"}
-              </button>
-            </form>
-          </div>
+          <PestanaReglas reglasIniciales={reglasIniciales} puedeCrearReglas={puedeCrearReglas} />
         </div>
       )}
 

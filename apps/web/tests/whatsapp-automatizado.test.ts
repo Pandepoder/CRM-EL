@@ -286,8 +286,9 @@ describe("WhatsApp automatizado: permisos, privacidad, bot, alertas y migración
     expect(r2.status).toBe(410);
 
     const cliente = await db();
+    const luisId = crypto.randomUUID();
     await cliente.insert(schema.contacts).values({
-      id: crypto.randomUUID(),
+      id: luisId,
       displayName: "Cumpleañero Test",
       firstName: "Luis",
       phone: "3355443322",
@@ -311,6 +312,16 @@ describe("WhatsApp automatizado: permisos, privacidad, bot, alertas y migración
     const segunda = await procesarReglasProgramadas(fechaMayo14);
     expect(primera.encolados).toBeGreaterThanOrEqual(1);
     expect(segunda.encolados).toBe(0);
+
+    // El texto exacto que le llega: su nombre de pila de la ficha («Luis»), no el de la cuenta ni la
+    // primera palabra del nombre completo («Cumpleañero»). El texto se descifra solo al leerlo.
+    const textos = await cliente
+      .select({ texto: schema.whatsappOutboundQueue.messageTextEncrypted })
+      .from(schema.whatsappOutboundQueue)
+      .where(eq(schema.whatsappOutboundQueue.contactId, luisId));
+    expect(textos.map((f) => f.texto)).toEqual([
+      "¡Feliz cumpleaños, Luis! 🎉 Desde Jalisco OS te mandamos un fuerte abrazo y nuestros mejores deseos en tu día. (Responde BAJA si prefieres no recibir estos mensajes.)"
+    ]);
   });
 
   // ---------------------------------------------------------------------------------------------
@@ -546,7 +557,7 @@ describe("WhatsApp automatizado: permisos, privacidad, bot, alertas y migración
     const creada = await crearCampanaWhatsapp(x.actor("AT"), await resolveUserNetworkScope(x.u.AT), {
       name: "zz campaña de Tonalá",
       kind: "difusion",
-      messageTemplate: "Hola {nombre}, te saluda el equipo.",
+      messageTemplate: "Hola {{nombre}}, te saluda el equipo.",
       segmentFilters: {}
     });
     expect(creada.ok).toBe(true);
@@ -561,6 +572,16 @@ describe("WhatsApp automatizado: permisos, privacidad, bot, alertas y migración
     `);
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every((r) => r.municipality_id === tonalaId)).toBe(true);
+
+    // Y a cada quien con su nombre de pila de la ficha, sin llaves a la vista ni nada cifrado.
+    const mensajes = await cliente
+      .select({ texto: schema.whatsappOutboundQueue.messageTextEncrypted, pila: schema.contacts.firstName })
+      .from(schema.whatsappOutboundQueue)
+      .innerJoin(schema.contacts, eq(schema.contacts.id, schema.whatsappOutboundQueue.contactId))
+      .where(eq(schema.whatsappOutboundQueue.campaignId, campaignId));
+    expect(mensajes.length).toBe(rows.length);
+    for (const m of mensajes) expect(m.texto).toBe(`Hola ${m.pila}, te saluda el equipo.`);
+    expect(mensajes.map((m) => m.texto)).toContain("Hola Luis, te saluda el equipo.");
   });
 
   it("las restricciones CHECK de la migración 0032 rechazan valores fuera de catálogo", async () => {

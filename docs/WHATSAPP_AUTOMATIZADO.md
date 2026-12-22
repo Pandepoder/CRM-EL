@@ -75,19 +75,29 @@ que esa persona tiene en la web:
 ### Carril 2 · Ciudadanos / público general
 - **Auto-registro con enlace (`REGISTRO-<slug>`):** captura datos con el mismo principio **sin oráculo**
   del formulario público (nunca revela si un teléfono ya existía en el padrón).
-- **Solicitud para unirse a brigada (`UNIRME-<slug>`):** crea una solicitud pendiente y dispara
-  alerta inmediata a quien lidera esa estructura.
+- **Solicitud para unirse a brigada (`UNIRME-<slug>`):** pide nombre completo y correo en un mensaje; quita
+  «mi nombre es», «gracias», «saludos», el celular y los emojis, y antes de crear la cuenta pregunta «¿Tu nombre es
+  *X*? SI/NO» (con NO se corrige solo el nombre). Luego crea la solicitud pendiente y avisa a quien lidera esa
+  estructura.
 - **Reportar una incidencia o petición:** conversación guiada sencilla.
 - **Darse de baja (`BAJA`, `STOP`, `CANCELAR`, `NO MÁS MENSAJES`, o pedirlo con otras palabras que la IA
-  entienda como baja):** marca `whatsapp_opt_out_at` de inmediato, cancela lo que ya estaba en la cola para esa
-  persona y el worker vuelve a revisarlo al enviar. «Cancelar» con un registro o reporte a medias solo cancela ese
-  borrador.
+  entienda como baja):** la baja es **del teléfono**: quedan de baja todas las fichas con ese número (la familia
+  que comparte celular), cada una con su renglón `whatsapp.opt_out` en la auditoría; se cancela lo que ya estaba en
+  la cola y el worker lo vuelve a revisar antes de mandar. Una ficha que se registre después con ese mismo número
+  tampoco recibe nada, ni siquiera un mensaje a mano (la ficha dice «dio de baja»). «Cancelar» con un registro o
+  reporte a medias solo cancela ese borrador.
+- **Volver a aceptar:** quien se vuelve a registrar con el QR desde ese celular quita la baja de las fichas del
+  teléfono (renglón `whatsapp.opt_in` por ficha); el permiso «ya aceptó mensajes» solo vuelve a la ficha que se
+  registró y a las que ya lo habían dado antes.
+- **Ficha dada de baja del padrón:** deja de recibir lo que tenía en la cola (se cancela con su motivo) y no vuelve
+  al reanudar una campaña.
 - **Vecino que no es del equipo:** su reporte o petición queda en la bandeja de WhatsApp (no se crea una incidencia)
   y el bot se lo dice así, sin prometer que «un coordinador ya lo tiene». Si reporta una emergencia o pide hablar
   con alguien, se avisa al maestro y a la administración de su municipio (preferencias `emergencias` y
   `mensajesUrgentes`) con el enlace a la conversación, y a la emergencia se le recuerda el 911.
 - **Campañas:** una campaña con municipio nunca sale de él, aunque la apruebe el maestro. Reanudar una campaña
-  pausada vuelve a poner en la cola lo que se canceló al pausar.
+  pausada vuelve a poner en la cola lo que se canceló al pausar (no lo que canceló una baja). Ver «Mensajes que
+  arma la administración», abajo.
 
 ### Intérprete híbrido: reglas locales + Gemini multimodal
 - **Sin `GEMINI_API_KEY` (0 pesos):** funcionan de inmediato todos los comandos (`/ayuda`, `/agenda`,
@@ -100,21 +110,47 @@ que esa persona tiene en la web:
   automáticamente a las reglas locales sin interrumpir el servicio.
 
 ### Alertas en tiempo real, cumpleaños y fechas conmemorativas
-Todas corren en hora de Jalisco (`America/Mexico_City`) con horario de respeto (**08:00 a 20:30**,
-excepto emergencias prioridad 1) e idempotencia en `whatsapp_dispatch_log` (nunca envía dos veces
-la misma felicitación el mismo día/año):
+Todas corren en hora de Jalisco (`America/Mexico_City`). Una regla solo se programa **de 8 a 20 h** y lo
+masivo nunca sale de 21:00 a 08:00 (excepto emergencias, prioridad 1); `whatsapp_dispatch_log` evita mandar dos
+veces la misma felicitación el mismo día o año. El cumpleaños es **solo para ciudadanos del padrón** (no para la
+gente del equipo):
 
 - **En tiempo real:** nueva incidencia (prioridad alta/emergencia) y nueva solicitud `UNIRME` para
   entrar a brigada.
-- **Reglas automáticas pre-cargadas** (encendibles/editables en `/whatsapp → Cumpleaños y alertas`):
+- **Reglas automáticas pre-cargadas** (se activan, pausan y **editan** —texto y hora, y en las fechas también
+  nombre, día y mes— en `/whatsapp → Cumpleaños y alertas`):
   - **Cumpleaños** diario (09:00; quienes nacieron el 29 de febrero se felicitan el 28 en años no bisiestos).
   - **Día de las Madres** (10 de mayo, 09:00).
   - **Navidad** (24 de diciembre, 10:00).
-  - **Año Nuevo** (31 de diciembre, 18:00).
+  - **Año Nuevo** (1 de enero, 10:00).
   - **Agenda matutina del equipo** (08:00).
-  - **Aviso de stock bajo** en almacén (10:00).
-  - Además administración puede agregar cualquier otra fecha fija (Día del Padre, 15 de septiembre, etc.)
+  - **Aviso de artículos por agotarse en Logística** (09:00).
+  - Además la administración puede agregar cualquier otra fecha fija (Día del Padre, 15 de septiembre, etc.)
     o lanzar campañas manuales desde `/whatsapp → Conmemorativos y campañas`.
+
+### Mensajes que arma la administración (campañas y reglas)
+- **Quién crea qué:** el maestro, todo (estatal o de un municipio). La administración municipal crea y edita
+  felicitaciones (cumpleaños y fechas) **de su municipio**; ve las estatales pero no las cambia. Los avisos al
+  equipo (agenda y Logística) solo los maneja el maestro, también los que quedaron de antes con municipio. Quien
+  administra **sin municipio** no crea campañas ni reglas (saldrían a todo el estado): la pantalla no le ofrece el
+  alta. «Incidencias +7 días» todavía no existe.
+- **Marcadores:** los datos de la persona van entre dos llaves y se ponen con botones. Campañas, cumpleaños y
+  fechas: `{{nombre}}`, `{{nombre_completo}}`, `{{municipio}}`, `{{colonia}}`. Agenda: `{{nombre}}`,
+  `{{nombre_completo}}`, `{{resumen}}`, `{{enlace}}`. Logística: lo mismo más `{{municipio}}`. Mayúsculas y
+  acentos no importan (`{{Nombre}}` vale); `{nombre}`, `{{nombre completo}}` o uno que no existe no se guardan
+  (el error dice cuál y sugiere el correcto). Lo guardado antes con un marcador mal escrito no sale: aprobar
+  responde 400 y el motor salta la regla, que la lista marca «Mensaje con un error».
+- **Nombre y datos:** `{{nombre}}` es el nombre de pila de la ficha (o, si falta o es «Ma.», «Lic.», el que sale del
+  nombre completo: «Ma. Guadalupe», «Ana»); al equipo, el nombre de pila de su cuenta. Colonias de relleno («Por
+  identificar», «S/N», «Ninguno»…) y el municipio «General (estatal)» salen vacíos, y se limpia lo que deja el hueco.
+- **Vista previa y confirmación:** el editor enseña cómo le llega a una persona de ejemplo (en Logística y agenda,
+  con un resumen y enlace como los reales) y, si el mensaje usa colonia o municipio, cómo le llega a quien no los
+  tiene. «Calcular destinatarios» dice a cuántos de verdad (tope de **5,000** por campaña), cuánto tarda al ritmo
+  diario de la línea y a cuántos les falta la colonia o el municipio. «Aprobar y enviar» y «Cancelar campaña»
+  piden confirmación.
+- **Corregir:** una campaña se edita (nombre y texto) en borrador o pausada; en una pausada, lo que falta por salir
+  se rearma con el texto nuevo. Aprobar la aparta en «enviando» antes de encolar, así nadie la corrige a medias.
+  Solo se pausa lo que se está enviando y no se cancela lo que ya terminó (409).
 
 ---
 

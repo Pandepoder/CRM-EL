@@ -39,6 +39,9 @@ walkthrough.md
 # ni se ejecutan dentro del contenedor. Mantenerlos fuera del contexto evita que
 # lleguen a la imagen por descuido y acorta el build.
 scripts/geo
+# Excepción: la tabla de municipios del INE (6 KB) la necesita `pnpm db:restore-geo`, que corre en el
+# contenedor `migrate` en cada despliegue. Sin ella ese paso fallaba siempre.
+!scripts/geo/municipios-ine-jalisco.json
 scripts/*.py
 scripts/db/*.py
 

@@ -28,6 +28,8 @@ import {
   schema
 } from "../../packages/shared/database/index.js";
 
+import { motivoParaNoEnviar } from "./antes-de-enviar.js";
+
 /**
  * Worker de WhatsApp para Jalisco OS (`pnpm whatsapp:worker` / servicio `whatsapp-worker` en Docker).
  *
@@ -362,7 +364,7 @@ async function iniciarBaileys(accountId: string) {
           await actualizarCuenta(accountId, {
             status: "disconnected",
             qrText: null,
-            lastError: cerroSesion ? "La sesión se cerró desde el celular. Pulsa «Conectar / Generar QR»." : null
+            lastError: cerroSesion ? "La sesión se cerró desde el celular. Pulsa «Conectar WhatsApp»." : null
           });
           if (cerroSesion) {
             await fs.rm(AUTH_DIR, { recursive: true, force: true }).catch(() => {});
@@ -375,7 +377,7 @@ async function iniciarBaileys(accountId: string) {
           await actualizarCuenta(accountId, {
             status: "disconnected",
             qrText: null,
-            lastError: "El código QR expiró sin escanearse. Pulsa «Conectar / Generar QR» cuando estés listo."
+            lastError: "El código QR expiró sin escanearse. Pulsa «Conectar WhatsApp» cuando estés listo."
           });
           return;
         }
@@ -445,6 +447,20 @@ async function enviarPorProveedor(provider: string, telefono: string, texto: str
   return enviado?.key.id || `baileys-${crypto.randomUUID()}`;
 }
 
+/** Marca la campaña como completada si ya no le queda nada por mandar. */
+async function cerrarCampanaSiYaNoQuedaNada(campaignId: string) {
+  await db.execute(sql`
+    UPDATE whatsapp_campaigns c
+    SET status = 'completada', updated_at = now()
+    WHERE c.id = ${campaignId}::uuid
+      AND c.status = 'enviando'
+      AND NOT EXISTS (
+        SELECT 1 FROM whatsapp_outbound_queue q
+        WHERE q.campaign_id = c.id AND q.status IN ('pending', 'processing')
+      )
+  `);
+}
+
 async function despacharColaSaliente(accountId: string, provider: string, dailyLimit: number) {
   if (provider === "baileys" && !sock) return;
 
@@ -465,6 +481,8 @@ async function despacharColaSaliente(accountId: string, provider: string, dailyL
     priority: number;
     recipient_phone_encrypted: string;
     message_text_encrypted: string;
+    recipient_phone_hash: string;
+    contact_id: string | null;
     campaign_id: string | null;
     attempts: number;
   }>(sql`
@@ -478,11 +496,8 @@ async function despacharColaSaliente(accountId: string, provider: string, dailyL
         -- Lo masivo (4-5) nunca sale en horario de silencio (21:00 a 08:00 en Jalisco), aunque se haya
         -- encolado sin hora.
         AND (priority < 4 OR extract(hour FROM now() AT TIME ZONE 'America/Mexico_City') BETWEEN 8 AND 20)
-        -- Quien pidió la baja no recibe nada automático, aunque ya estuviera en la cola.
-        AND (priority <= 2 OR NOT EXISTS (
-          SELECT 1 FROM contacts c
-          WHERE c.id = whatsapp_outbound_queue.contact_id AND c.whatsapp_opt_out_at IS NOT NULL
-        ))
+        -- Quien pidió la baja (o ya no está en el padrón) no recibe nada automático: se revisa abajo, antes
+        -- de mandar, y se cancela en vez de quedarse para siempre en la cola.
       ORDER BY priority ASC, scheduled_for ASC
       LIMIT 1
       FOR UPDATE SKIP LOCKED
@@ -491,20 +506,12 @@ async function despacharColaSaliente(accountId: string, provider: string, dailyL
     SET status = 'processing', locked_at = now(), locked_by = ${WORKER_ID}, attempts = attempts + 1
     FROM siguiente
     WHERE q.id = siguiente.id
-    RETURNING q.id, q.priority, q.recipient_phone_encrypted, q.message_text_encrypted, q.campaign_id, q.attempts
+    RETURNING q.id, q.priority, q.recipient_phone_encrypted, q.message_text_encrypted, q.recipient_phone_hash, q.contact_id,
+      q.campaign_id, q.attempts
   `);
 
   const item = rows[0];
   if (!item) return;
-
-  // Ritmo humano anti-baneo para campañas y cumpleaños (6–14 segundos aleatorios entre mensajes)
-  if (provider === "baileys" && item.priority >= 4) {
-    const esperaMs = 6000 + crypto.randomInt(0, 8000);
-    const transcurrido = Date.now() - ultimoEnvioMasivoEn;
-    if (transcurrido < esperaMs) {
-      await sleep(esperaMs - transcurrido);
-    }
-  }
 
   const telefono = decryptData(item.recipient_phone_encrypted);
   const texto = decryptData(item.message_text_encrypted);
@@ -514,6 +521,32 @@ async function despacharColaSaliente(accountId: string, provider: string, dailyL
       .set({ status: "dead_letter", lastError: "No se pudo descifrar el destinatario o el texto." })
       .where(eq(schema.whatsappOutboundQueue.id, item.id));
     return;
+  }
+
+  // Última revisión: entre que se encoló y ahora, la ficha pudo darse de baja del padrón o alguien con
+  // ese teléfono pudo responder BAJA. Entonces no sale: se cancela con su motivo.
+  const motivo = await motivoParaNoEnviar(db, {
+    priority: item.priority,
+    contactId: item.contact_id,
+    telefono,
+    recipientPhoneHash: item.recipient_phone_hash
+  });
+  if (motivo) {
+    await db
+      .update(schema.whatsappOutboundQueue)
+      .set({ status: "cancelled", lastError: motivo, lockedAt: null, lockedBy: null })
+      .where(eq(schema.whatsappOutboundQueue.id, item.id));
+    if (item.campaign_id) await cerrarCampanaSiYaNoQuedaNada(item.campaign_id);
+    return;
+  }
+
+  // Ritmo humano anti-baneo para campañas y cumpleaños (6–14 segundos aleatorios entre mensajes)
+  if (provider === "baileys" && item.priority >= 4) {
+    const esperaMs = 6000 + crypto.randomInt(0, 8000);
+    const transcurrido = Date.now() - ultimoEnvioMasivoEn;
+    if (transcurrido < esperaMs) {
+      await sleep(esperaMs - transcurrido);
+    }
   }
 
   try {
@@ -536,17 +569,7 @@ async function despacharColaSaliente(accountId: string, provider: string, dailyL
         SET total_sent = total_sent + 1, updated_at = now()
         WHERE id = ${item.campaign_id}::uuid
       `);
-      // Marcar campaña como completada si ya no quedan pendientes
-      await db.execute(sql`
-        UPDATE whatsapp_campaigns c
-        SET status = 'completada', updated_at = now()
-        WHERE c.id = ${item.campaign_id}::uuid
-          AND c.status = 'enviando'
-          AND NOT EXISTS (
-            SELECT 1 FROM whatsapp_outbound_queue q
-            WHERE q.campaign_id = c.id AND q.status IN ('pending', 'processing')
-          )
-      `);
+      await cerrarCampanaSiYaNoQuedaNada(item.campaign_id);
     }
   } catch (err) {
     const motivo = err instanceof Error ? err.message : String(err);
@@ -642,7 +665,7 @@ async function main() {
       void iniciarBaileys(cuenta.id);
     } else {
       await actualizarCuenta(cuenta.id, { status: "disconnected", qrText: null, lastHeartbeatAt: new Date() });
-      console.log("[whatsapp-worker] Sin sesión vinculada todavía. Esperando clic en «Conectar / Generar QR» desde /whatsapp.");
+      console.log("[whatsapp-worker] Sin sesión vinculada todavía. Esperando clic en «Conectar WhatsApp» desde /whatsapp.");
     }
   } else if (cuenta.provider === "meta") {
     const metaLista = Boolean(env.private.WHATSAPP_META_ACCESS_TOKEN && env.private.WHATSAPP_META_PHONE_NUMBER_ID);

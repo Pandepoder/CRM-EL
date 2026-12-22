@@ -14,11 +14,15 @@ const esquemaFiltros = z.object({
 
 const esquemaPost = z.object({
   previewOnly: z.boolean().optional(),
-  name: z.string().trim().max(120).optional(),
-  kind: z.enum(["difusion", "conmemorativo", "cumpleanos", "alerta"]).default("conmemorativo"),
-  messageTemplate: z.string().trim().max(1800).optional(),
+  // Los topes (120 y 1,800) los revisa el servicio, que dice qué corregir; aquí solo se evita lo enorme.
+  name: z.string().trim().max(400).optional(),
+  // Ya no se pide en la pantalla (no cambia cuándo ni cómo sale); se acepta por compatibilidad.
+  kind: z.enum(["difusion", "conmemorativo", "cumpleanos", "alerta"]).optional(),
+  messageTemplate: z.string().trim().max(4000).optional(),
   segmentFilters: esquemaFiltros.default({}),
-  clientRequestId: z.string().uuid().optional()
+  clientRequestId: z.string().uuid().optional(),
+  // Solo con `previewOnly`: cuenta a quien mandaría esa campaña guardada (un id mal formado da 404).
+  campaignId: z.string().max(100).optional()
 });
 
 export async function GET() {
@@ -36,12 +40,15 @@ export async function POST(request: Request) {
   const actor = await actorFromSession();
   if (!actor) return unauthorized();
   const alcance = await resolveUserNetworkScope(actor.actorId);
+  if (!alcance.isAdmin) {
+    return NextResponse.json({ code: "forbidden", message: "Solo administración puede crear campañas." }, { status: 403 });
+  }
 
   let cuerpo: unknown;
   try {
     cuerpo = await request.json();
   } catch {
-    return NextResponse.json({ code: "json_invalido", message: "Cuerpo JSON inválido." }, { status: 400 });
+    return NextResponse.json({ code: "json_invalido", message: "No pudimos leer los datos enviados." }, { status: 400 });
   }
   const parsed = esquemaPost.safeParse(cuerpo);
   if (!parsed.success) {
@@ -49,7 +56,7 @@ export async function POST(request: Request) {
   }
 
   if (parsed.data.previewOnly) {
-    const prev = await previsualizarSegmentoCampana(alcance, parsed.data.segmentFilters);
+    const prev = await previsualizarSegmentoCampana(alcance, parsed.data.segmentFilters, parsed.data.campaignId);
     if (!prev.ok) return NextResponse.json({ code: prev.code, message: prev.message }, { status: prev.status });
     return NextResponse.json(prev);
   }
