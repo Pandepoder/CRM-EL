@@ -3,7 +3,7 @@ import { z } from "zod";
 
 import { actorFromSession, unauthorized } from "@/lib/api-helpers";
 import { resolveUserNetworkScope } from "@/lib/network-hierarchy";
-import { procesarMensajeEntranteWhatsapp } from "@/lib/whatsapp-bot-servicio";
+import { motivoSiTelefonoDeSimulacionAjeno, procesarMensajeEntranteWhatsapp } from "@/lib/whatsapp-bot-servicio";
 
 const esquema = z.object({
   telefono: z.string().trim().min(10).max(20),
@@ -13,15 +13,17 @@ const esquema = z.object({
 });
 
 /**
- * Simulador interno para administración: permite probar el bot, los comandos y la interpretación IA
- * de extremo a extremo desde `/whatsapp` antes o después de escanear el QR.
+ * Simulador interno del maestro: prueba el bot, los comandos y la interpretación IA de extremo a extremo
+ * desde `/whatsapp`. Lo que se hace aquí se guarda de verdad, así que no deja hacerse pasar por nadie:
+ * solo el propio WhatsApp vinculado del maestro o un número que no sea de ninguna cuenta ni de ningún
+ * ciudadano del padrón. Cada uso queda en la auditoría con el actor real.
  */
 export async function POST(request: Request) {
   const actor = await actorFromSession();
   if (!actor) return unauthorized();
   const alcance = await resolveUserNetworkScope(actor.actorId);
-  if (!alcance.isAdmin) {
-    return NextResponse.json({ code: "forbidden", message: "Solo administración puede usar el simulador." }, { status: 403 });
+  if (!alcance.isMaster) {
+    return NextResponse.json({ code: "forbidden", message: "Solo el administrador maestro puede usar el simulador." }, { status: 403 });
   }
 
   let cuerpo: unknown;
@@ -35,12 +37,16 @@ export async function POST(request: Request) {
     return NextResponse.json({ code: "datos_invalidos", message: "Escribe un teléfono (10 dígitos) y un mensaje." }, { status: 400 });
   }
 
+  const ajeno = await motivoSiTelefonoDeSimulacionAjeno(parsed.data.telefono, actor.actorId);
+  if (ajeno) return NextResponse.json({ code: "telefono_ajeno", message: ajeno }, { status: 400 });
+
   const r = await procesarMensajeEntranteWhatsapp({
     fromPhone: parsed.data.telefono,
     text: parsed.data.texto,
     latitude: parsed.data.latitude,
     longitude: parsed.data.longitude,
-    modoSimulacion: true
+    modoSimulacion: true,
+    simuladoPor: actor.actorId
   });
   return NextResponse.json(r);
 }

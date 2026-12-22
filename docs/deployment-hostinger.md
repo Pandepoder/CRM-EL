@@ -18,13 +18,16 @@ Esta guía describe cómo desplegar Tonalá OS en un VPS de Hostinger utilizando
 
 2. **Configurar Variables de Entorno**
    ```bash
-   cp .env.example .env
-   # Edita el .env según corresponda
+   cp .env.production.example .env
+   # Cambia CADA valor que diga REEMPLAZA:
+   #   SESSION_SECRET            -> openssl rand -base64 32
+   #   DATABASE_ENCRYPTION_KEY   -> openssl rand -hex 16   (guárdala aparte: sin ella el padrón no se descifra)
+   #   POSTGRES_PASSWORD y ADMIN_PASSWORD -> contraseñas largas y distintas
    ```
-   Asegúrate de configurar en el entorno (o en `.env` en la misma carpeta):
-   - `DOMAIN=tudominio.com` (Para que Caddy genere los certificados SSL)
-   - `DATABASE_URL=postgres://tonala:LA_MISMA_DE_ARRIBA@db:5432/tonala_os`
-   - Claves de autenticación como `SESSION_SECRET`
+   El sistema **no arranca** si alguno se queda con el valor de ejemplo (`REEMPLAZA…` o `change-me`).
+   Configura también `DOMAIN=tudominio.com` (para que Caddy genere los certificados). La primera vez prepara la
+   base con `docker compose run --rm migrate pnpm db:bootstrap`. Para actualizar después, usa
+   `python scripts/deploy-live-update.py`.
 
 3. **Levantar los Servicios**
    ```bash

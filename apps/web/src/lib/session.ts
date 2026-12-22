@@ -1,5 +1,7 @@
 import type { SessionOptions } from "iron-session";
 
+import { motivoSiValorDeEjemplo } from "@tonala/config";
+
 export type SessionData = Readonly<{
   userId: string;
   email: string;
@@ -31,6 +33,8 @@ function sessionPassword(): string {
   if (!secret || secret.length < 32) {
     throw new Error("SESSION_SECRET must be set with at least 32 characters.");
   }
+  const deEjemplo = motivoSiValorDeEjemplo("SESSION_SECRET", secret);
+  if (deEjemplo) throw new Error(deEjemplo);
   return secret;
 }
 

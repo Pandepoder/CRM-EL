@@ -77,7 +77,9 @@ export const ACCIONES: Record<string, string> = {
   "whatsapp.opt_out": "Ciudadano dio de baja mensajes de WhatsApp",
   "whatsapp.bot_contact_create": "Ciudadano registrado vía WhatsApp",
   "whatsapp.bot_user_approve": "Solicitud de brigada aprobada vía WhatsApp",
-  "whatsapp.account_activate": "Cuenta activada desde enlace de WhatsApp"
+  "whatsapp.account_activate": "Cuenta activada desde enlace de WhatsApp",
+  "whatsapp.simulation": "Mensaje de prueba en el simulador de WhatsApp",
+  "whatsapp.link_attempt_blocked": "Intentos de vinculación de WhatsApp bloqueados"
 };
 
 /** Grupos del filtro de la pantalla: prefijos de acción. */

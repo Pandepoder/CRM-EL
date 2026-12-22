@@ -25,7 +25,7 @@ export default async function WhatsappPage({
 
   const [conversacionesIniciales, cuentaInicial, campanasIniciales, reglasIniciales] = await Promise.all([
     consultarConversacionesWhatsapp(alcance).catch(() => []),
-    alcance.isAdmin ? obtenerResumenCuentaWhatsapp(alcance).catch(() => null) : Promise.resolve(null),
+    alcance.isMaster ? obtenerResumenCuentaWhatsapp(alcance).catch(() => null) : Promise.resolve(null),
     alcance.isAdmin ? listarCampanasWhatsapp(alcance).catch(() => []) : Promise.resolve([]),
     alcance.isAdmin ? listarReglasWhatsapp(alcance).catch(() => []) : Promise.resolve([])
   ]);

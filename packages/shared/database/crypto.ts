@@ -49,6 +49,15 @@ function getEncryptionKey(): Buffer {
         "Generate a real key with `openssl rand -hex 16` and set it before starting the app."
     );
   }
+  // También «REEMPLAZA_CON_openssl_rand_-hex_16» de .env.production.example: con 34 caracteres
+  // pasaba la regla del largo. (La misma regla que motivoSiValorDeEjemplo de @tonala/config, escrita
+  // aquí para no depender de más exportaciones de ese módulo, que varias pruebas sustituyen.)
+  if (/REEMPLAZA/i.test(keyStr)) {
+    throw new Error(
+      "DATABASE_ENCRYPTION_KEY sigue con el valor de ejemplo de .env.production.example. " +
+        "Genera una de verdad con `openssl rand -hex 16` antes de arrancar."
+    );
+  }
 
   llaveCacheada = Buffer.from(keyStr.slice(0, 32), "utf-8");
   // Se recuerda el valor crudo del entorno, no el ya validado: es contra ese que se compara

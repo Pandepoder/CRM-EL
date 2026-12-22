@@ -19,8 +19,11 @@ API oficial**. Para operar sin bloqueos mientras permanezca activo:
 
 1. **Usa un número dedicado de campaña**, nunca el teléfono personal de un coordinador o candidato.
 2. **Respeta el tope diario anti-bloqueo** (`WHATSAPP_DAILY_LIMIT=150` por omisión; ajustable en
-   `/whatsapp → Conexión QR y pruebas`). Las alertas de emergencia (prioridad 1) pueden salir
-   aunque se alcance el tope.
+   `/whatsapp → Conexión QR y pruebas`, solo el maestro). El tope solo cuenta y frena lo que el sistema manda
+   por su cuenta (avisos al equipo, agenda, cumpleaños y campañas). Las respuestas del bot a quien le escribe y
+   las emergencias siempre salen y no gastan el cupo. Lo masivo (cumpleaños y campañas) nunca sale de 21:00 a
+   08:00: una campaña aprobada de noche queda programada para las 8 de la mañana. Si el worker se reinicia a
+   mitad de un envío, al volver devuelve a la cola lo que quedó a medias.
 3. **No hagas envíos masivos en frío** a personas que nunca han escrito o aceptado contacto.
    El worker aplica ritmo humano aleatorio (**6 a 14 segundos** entre mensajes masivos) y respeta
    estrictamente `BAJA` / `STOP` / `CANCELAR`.
@@ -36,7 +39,9 @@ API oficial**. Para operar sin bloqueos mientras permanezca activo:
 
 ### Carril 1 · Equipo vinculado (administración, dirección, líderes, capturistas, brigadistas)
 Cada persona vincula su propio WhatsApp una sola vez desde **`/perfil` → Seguridad → «Mi WhatsApp y alertas»**
-generando un código de 6 dígitos y enviando `VINCULAR 123456` al número oficial.
+generando un código de 6 dígitos y enviando `VINCULAR 123456` al número oficial. Cada código vence en
+10 minutos y generar uno nuevo anula el anterior; cada número tiene **5 intentos por hora** (lo que pasa
+de ahí queda en `audit_logs` como `whatsapp.link_attempt_blocked`).
 
 Una vez vinculado, cada mensaje se ejecuta **bajo el mismo rol, municipio y alcance (`UserNetworkScope`)**
 que esa persona tiene en la web:
@@ -44,17 +49,26 @@ que esa persona tiene en la web:
 - **Registrar ciudadanos y apoyos (`contacts` + `contact_utilities`):**  
   Ejemplo: `Alta María Pérez López, tel 3312345678, calle Hidalgo 45, col. Centro, Tonalá, cumple 14 de mayo, quiere un tinaco`.  
   El bot resume lo entendido y pide confirmación (`SI`, `NO`, `👍`, `❌`) antes de escribir. Si el
-  teléfono ya existe, avisa en lugar de duplicar (salvo indicación explícita).
+  teléfono ya existe, avisa en lugar de duplicar (salvo indicación explícita). Los apoyos pasan por
+  `registrarUtilidadDeContacto`: quien no tiene `ContactsCreate` (el brigadista) recibe «Solo consulta».
 - **Registrar prospectos rápidos (`rapid_activity_prospects`):**  
-  Ejemplo: `Prospecto Don Carlos, líder de colonia El Rosario, interesado en reunión`.
+  Ejemplo: `Prospecto Don Carlos, líder de colonia El Rosario, interesado en reunión`. Un alta que dicta un
+  brigadista entra como prospecto **sin teléfono, correo ni calle** (esas columnas no van cifradas): solo
+  nombre, colonia y municipio; su líder completa los datos al registrarlo como ciudadano.
 - **Reportar incidencias en campo (`event_reports`):**  
-  Texto, foto o pin GPS (ubica la sección electoral automáticamente con Turf.js). Si reporta un
-  capturista o brigadista, entra como aviso «por aceptar» respetando la regla de mando.
+  Texto, foto o pin GPS (ubica la sección electoral automáticamente con Turf.js). **Sin ubicación no se
+  registra:** el bot la pide (📎 → Ubicación) antes de confirmar, nunca pone un punto inventado. El
+  municipio sale de la sección, no del que se escriba. Si reporta un capturista o brigadista, entra como
+  aviso «por aceptar» respetando la regla de mando.
 - **Registrar peticiones de Escucha Social (`social_listening`):**  
-  Ejemplo: `Petición de vecina en col. Jalisco: pide luminaria en la esquina`.
+  Ejemplo: `Petición de vecina en col. Jalisco: pide luminaria en la esquina`. El título y la descripción
+  se guardan sin teléfonos, correos ni domicilio (`quitarDatosDeContacto`), y el municipio es el de quien la
+  anota, como en la pantalla.
 - **Consultar agenda y crear cuentas de equipo:**  
-  `/agenda` o «¿qué tengo hoy?»; administración puede crear cuentas o aprobar/rechazar solicitudes
-  (`APROBAR <id>`, `RECHAZAR <id>`). **Nunca se envían contraseñas por WhatsApp:** la persona
+  `/agenda` o «¿qué tengo hoy?»; administración puede crear cuentas. Aprobar o rechazar solicitudes
+  (`APROBAR <id>`, `RECHAZAR <id>`) sigue la misma regla que la web: el maestro; la administración, sobre
+  su municipio o los equipos que gobierna; el líder, sobre su propio equipo. Quien solo compartió su
+  enlace de invitación no decide, y el aviso de una solicitud nueva le llega a los líderes del equipo. **Nunca se envían contraseñas por WhatsApp:** la persona
   recibe un enlace temporal de un solo uso hacia `/activar-cuenta?token=...` (vigente 24 h) donde
   elige su propia contraseña.
 
@@ -64,8 +78,16 @@ que esa persona tiene en la web:
 - **Solicitud para unirse a brigada (`UNIRME-<slug>`):** crea una solicitud pendiente y dispara
   alerta inmediata a quien lidera esa estructura.
 - **Reportar una incidencia o petición:** conversación guiada sencilla.
-- **Darse de baja (`BAJA`, `STOP`, `CANCELAR`, `NO MÁS MENSAJES`):** marca `whatsapp_opt_out_at` de
-  inmediato y bloquea futuros envíos masivos o conmemorativos.
+- **Darse de baja (`BAJA`, `STOP`, `CANCELAR`, `NO MÁS MENSAJES`, o pedirlo con otras palabras que la IA
+  entienda como baja):** marca `whatsapp_opt_out_at` de inmediato, cancela lo que ya estaba en la cola para esa
+  persona y el worker vuelve a revisarlo al enviar. «Cancelar» con un registro o reporte a medias solo cancela ese
+  borrador.
+- **Vecino que no es del equipo:** su reporte o petición queda en la bandeja de WhatsApp (no se crea una incidencia)
+  y el bot se lo dice así, sin prometer que «un coordinador ya lo tiene». Si reporta una emergencia o pide hablar
+  con alguien, se avisa al maestro y a la administración de su municipio (preferencias `emergencias` y
+  `mensajesUrgentes`) con el enlace a la conversación, y a la emergencia se le recuerda el 911.
+- **Campañas:** una campaña con municipio nunca sale de él, aunque la apruebe el maestro. Reanudar una campaña
+  pausada vuelve a poner en la cola lo que se canceló al pausar.
 
 ### Intérprete híbrido: reglas locales + Gemini multimodal
 - **Sin `GEMINI_API_KEY` (0 pesos):** funcionan de inmediato todos los comandos (`/ayuda`, `/agenda`,
@@ -118,6 +140,9 @@ la misma felicitación el mismo día/año):
   brigadista): un ID fuera de alcance siempre responde `404`, y las consultas del maestro quedan en
   `audit_logs` (`master.view`).
 - Las credenciales locales de Baileys (`.whatsapp-auth/`) están en `.gitignore` y nunca se suben al repositorio.
+- Direcciones LID de Baileys 7: cuando WhatsApp esconde el número (`remoteJid` «…@lid»), el worker toma el
+  teléfono de `remoteJidAlt` o del mapa LID→teléfono de la sesión y responde por el mismo chat. Un mensaje sin
+  teléfono legible se omite: nunca se usan los dígitos del LID como si fueran un teléfono.
 
 ---
 
@@ -130,11 +155,15 @@ la misma felicitación el mismo día/año):
    - El servicio `migrate` aplica `0032` y calcula `user_profiles.phone_hash`.
    - El servicio `whatsapp-worker` arranca en estado `disconnected` esperando tu orden (si ya había
      una sesión vinculada en el volumen `tonala_os_whatsapp_auth`, reconecta automáticamente).
-3. Entra con una cuenta de administración a **`/whatsapp` → Conexión QR y pruebas** y pulsa
+3. Entra con la cuenta del **administrador maestro** a **`/whatsapp` → Conexión QR y pruebas** (la línea es una sola
+   para todo el estado: la administración municipal no ve esta pestaña) y pulsa
    **«Conectar / Generar QR»**.
 4. En el celular dedicado abre **WhatsApp → Dispositivos vinculados → Vincular un dispositivo** y
    escanea el QR que aparece en pantalla.
-5. Para probar el bot sin mandar mensajes reales, usa el **Simulador** en esa misma pestaña.
+5. Para probar el bot sin mandar mensajes reales, usa el **Simulador** en esa misma pestaña. Lo que hace
+   el simulador **se guarda de verdad**: solo acepta tu propio WhatsApp vinculado o un número que no sea de
+   ninguna cuenta ni de ningún ciudadano, no vincula cuentas y cada mensaje queda en `audit_logs`
+   (`whatsapp.simulation`) a tu nombre.
 
 ### En local (desarrollo)
 1. Levanta la base y la app (`pnpm db:start`, `pnpm web:dev`).
@@ -168,12 +197,14 @@ Edita `/opt/crm-el/.env` cambiando únicamente estas variables:
 
 ```env
 WHATSAPP_PROVIDER=meta
-WHATSAPP_DAILY_LIMIT=1000
 WHATSAPP_META_ACCESS_TOKEN=<token_permanente_system_user>
 WHATSAPP_META_APP_SECRET=<app_secret_de_tu_app_meta>
 WHATSAPP_META_VERIFY_TOKEN=<cadena_aleatoria_larga_que_tu_eliges>
 WHATSAPP_META_PHONE_NUMBER_ID=<phone_number_id_de_meta>
 ```
+
+Con Meta el tope diario puede subir (por ejemplo a 1000), pero se cambia en **`/whatsapp` → Conexión QR y
+pruebas**: `WHATSAPP_DAILY_LIMIT` en `.env` solo cuenta la primera vez que se crea la cuenta.
 
 ### Paso 3 · Reiniciar y conectar el webhook
 1. Reinicia los contenedores:

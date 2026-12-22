@@ -147,7 +147,13 @@ def deploy():
     dominio = os.environ["PROD_DOMAIN"]
     admin_email = os.environ["PROD_ADMIN_EMAIL"]
 
+    # Solo en la primera instalación: si ya hay un .env no se toca. Reescribirlo borraba las variables
+    # que se agregaron después a mano (WhatsApp, IA, YouTube…).
     cmd_env = f"""
+    if [ -f /opt/crm-el/.env ]; then
+      echo ".env ya existe: no se reescribe."
+      exit 0
+    fi
     cat << 'EOF' > /opt/crm-el/.env
 DATABASE_URL=postgres://tonala:{pg_password}@db:5432/tonala_os
 POSTGRES_HOST=db
@@ -220,16 +226,14 @@ EOF
     print("\nEsperando inicialización de los servicios en Docker...")
     time.sleep(10)
 
-    # 8. Ejecutar migraciones Drizzle y Limpieza de Producción
+    # 8. Ejecutar migraciones. Nunca `db:clean` aquí: con datos reales vaciaría el padrón. La imagen
+    # web no trae las herramientas de base de datos: las migraciones van en el contenedor migrate.
     cmd_db = """
     cd /opt/crm-el
     echo "Ejecutando migraciones de base de datos..."
-    docker compose exec -T web pnpm db:migrate
-    
-    echo "Ejecutando preparación y limpieza de base de datos para PRODUCCIÓN..."
-    docker compose exec -T web pnpm db:clean
+    docker compose run --rm migrate pnpm db:migrate
     """
-    ok, _ = run_remote_command(client, cmd_db, "7. Ejecución de Migraciones y Limpieza de BD")
+    ok, _ = run_remote_command(client, cmd_db, "7. Ejecución de Migraciones")
     if not ok:
         sys.exit(1)
 

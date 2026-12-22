@@ -96,3 +96,30 @@ export function loadAppEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
 export function loadPublicEnv(source: NodeJS.ProcessEnv = process.env): PublicEnv {
   return publicEnvSchema.parse(source);
 }
+
+/**
+ * ¿Sigue este secreto con el texto de una plantilla (`.env.example`, `.env.production.example`)?
+ *
+ * Las plantillas pasan la regla de «32 caracteres o más», así que copiarlas sin cambiar nada
+ * arrancaba el sistema con un SESSION_SECRET o una llave de cifrado que están en git: con ellos
+ * cualquiera fabrica una sesión de maestro o descifra el padrón. «REEMPLAZA…» y la llave de
+ * ejemplo se rechazan siempre; el «change-me» de desarrollo, solo cuando el entorno se declara
+ * de producción (`NEXT_PUBLIC_APP_ENV=production`), para no romper el entorno local.
+ *
+ * Devuelve el motivo del rechazo, o `null` si el valor no es de ejemplo.
+ */
+export function motivoSiValorDeEjemplo(
+  nombre: string,
+  valor: string | null | undefined,
+  source: NodeJS.ProcessEnv = process.env
+): string | null {
+  const v = valor?.trim();
+  if (!v) return null;
+  const dePlantilla = /REEMPLAZA/i.test(v) || v === "12345678901234567890123456789012";
+  const deDesarrollo = /change-me/i.test(v) && source.NEXT_PUBLIC_APP_ENV === "production";
+  if (!dePlantilla && !deDesarrollo) return null;
+  return (
+    `${nombre} sigue con el valor de ejemplo de la plantilla .env. ` +
+    "Genera uno de verdad (`openssl rand -base64 32`) y ponlo en el .env antes de arrancar."
+  );
+}

@@ -112,4 +112,7 @@ def deploy():
     print("=======================================================")
 
 if __name__ == "__main__":
-    deploy()
+    # Obsoleto: se tragaba los errores de migración (`|| true`) y migraba desde la imagen web, que no
+    # trae las herramientas de base de datos. El despliegue de todos los días es deploy-live-update.py.
+    print("Este script está retirado. Usa: python scripts/deploy-live-update.py")
+    sys.exit(1)

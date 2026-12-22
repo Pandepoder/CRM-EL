@@ -118,13 +118,13 @@ export default function WhatsappClient({
   reglasIniciales: ReglaItem[];
 }) {
   const tabPorDefecto: TabKey =
-    tabInicial === "conexion" && esAdmin
+    tabInicial === "conexion" && esMaestro
       ? "conexion"
       : tabInicial === "campanas" && esAdmin
         ? "campanas"
         : tabInicial === "reglas" && esAdmin
           ? "reglas"
-          : esAdmin && cuentaInicial && cuentaInicial.status !== "connected" && conversacionesIniciales.length === 0
+          : esMaestro && cuentaInicial && cuentaInicial.status !== "connected" && conversacionesIniciales.length === 0
             ? "conexion"
             : "conversaciones";
 
@@ -204,7 +204,7 @@ export default function WhatsappClient({
   }, []);
 
   const cargarCuenta = useCallback(async () => {
-    if (!esAdmin) return;
+    if (!esMaestro) return;
     try {
       const r = await fetch("/api/whatsapp/cuenta");
       if (!r.ok) return;
@@ -213,7 +213,7 @@ export default function WhatsappClient({
     } catch {
       /* sin señal */
     }
-  }, [esAdmin]);
+  }, [esMaestro]);
 
   const cargarCampanas = useCallback(async () => {
     if (!esAdmin) return;
@@ -239,13 +239,13 @@ export default function WhatsappClient({
 
   // Refresco automático del QR / estado cada 4 s mientras está en la pestaña de conexión
   useEffect(() => {
-    if (!esAdmin || tab !== "conexion") return;
+    if (!esMaestro || tab !== "conexion") return;
     void cargarCuenta();
     const timer = window.setInterval(() => {
       void cargarCuenta();
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [esAdmin, tab, cargarCuenta]);
+  }, [esMaestro, tab, cargarCuenta]);
 
   // Refresco suave de conversaciones cada 8 s en la bandeja
   useEffect(() => {
@@ -451,13 +451,15 @@ export default function WhatsappClient({
     }
   }
 
-  const todasLasPestanas: ReadonlyArray<{ id: TabKey; label: string; soloAdmin?: boolean }> = [
+  // La línea es una sola para todo el estado: su conexión (QR, reiniciar, límite diario) y el simulador
+  // son solo del maestro. Campañas y reglas, de toda administración, cada quien en su municipio.
+  const todasLasPestanas: ReadonlyArray<{ id: TabKey; label: string; soloAdmin?: boolean; soloMaestro?: boolean }> = [
     { id: "conversaciones", label: "Conversaciones" },
     { id: "campanas", label: "Conmemorativos y campañas", soloAdmin: true },
     { id: "reglas", label: "Cumpleaños y alertas", soloAdmin: true },
-    { id: "conexion", label: "Conexión QR y pruebas", soloAdmin: true }
+    { id: "conexion", label: "Conexión QR y pruebas", soloMaestro: true }
   ];
-  const pestanas = todasLasPestanas.filter((t) => !t.soloAdmin || esAdmin);
+  const pestanas = todasLasPestanas.filter((t) => (!t.soloAdmin || esAdmin) && (!t.soloMaestro || esMaestro));
 
   return (
     <div className="max-w-6xl mx-auto p-4 md:p-6 space-y-5">

@@ -222,6 +222,24 @@ export function esCumpleanosHoy(birthDate: Date | null | undefined, ahora: Date 
 }
 
 /** ¿Está permitido enviar un aviso no urgente a esta hora de Jalisco? */
+/**
+ * El primer momento, desde `ahora`, fuera del horario de silencio (por omisión de 21:00 a 08:00 en
+ * Jalisco). Si `ahora` ya está permitido, lo devuelve tal cual. Sirve para programar envíos masivos:
+ * una campaña aprobada de noche sale a las 8 de la mañana.
+ */
+export function siguienteMomentoPermitido(
+  ahora: Date,
+  preferencias: Pick<PreferenciasAlertas, "silencioInicio" | "silencioFin"> = PREFERENCIAS_ALERTA_POR_OMISION
+): Date {
+  let t = ahora;
+  // Jalisco no tiene horario de verano y su diferencia con UTC es de horas enteras: basta avanzar
+  // de hora en punto en hora en punto.
+  for (let i = 0; i < 48 && !estaEnHorarioPermitido(t, preferencias); i++) {
+    t = new Date(Math.floor(t.getTime() / 3_600_000) * 3_600_000 + 3_600_000);
+  }
+  return t;
+}
+
 export function estaEnHorarioPermitido(
   ahora: Date,
   preferencias: Pick<PreferenciasAlertas, "silencioInicio" | "silencioFin"> = PREFERENCIAS_ALERTA_POR_OMISION,
@@ -255,7 +273,23 @@ export function renderizarPlantilla(
 // Nivel 1: Reglas deterministas (0 tokens, siempre disponibles)
 // -----------------------------------------------------------------------------
 
-const PALABRAS_BAJA = new Set(["baja", "alto", "stop", "no mas", "cancelar mensajes", "desuscribir", "salir"]);
+// «cancelar» a secas también es baja (así lo promete el documento), salvo que haya un borrador abierto:
+// entonces cancela el borrador (ver procesarMensajeEntranteWhatsapp).
+const PALABRAS_BAJA = new Set([
+  "baja",
+  "darme de baja",
+  "alto",
+  "stop",
+  "no mas",
+  "no mas mensajes",
+  "ya no quiero mensajes",
+  "no quiero mensajes",
+  "cancelar",
+  "cancelar mensajes",
+  "desuscribir",
+  "unsubscribe",
+  "salir"
+]);
 
 export function esComandoBaja(texto: string): boolean {
   return PALABRAS_BAJA.has(sinAcentos(texto).replace(/[!.,?¿¡]/g, "").trim());
@@ -354,6 +388,24 @@ function detectarMunicipioEnMensaje(texto: string): string | null {
     if (porFragmento) return porFragmento;
   }
   return null;
+}
+
+/**
+ * Quita de un texto libre lo que identifica a una persona antes de guardarlo en una columna que no va
+ * cifrada (título y descripción de una petición o una incidencia, notas de un prospecto): teléfonos en
+ * cualquier formato —también con lada entre paréntesis o con +52—, correos y el domicilio que el
+ * intérprete haya reconocido. Lo que se ve en una lista no puede traer el teléfono de un vecino.
+ */
+export function quitarDatosDeContacto(texto: string, entidades?: Pick<EntidadesExtraidas, "domicilio" | "correo"> | null): string {
+  let limpio = texto
+    .replace(/(?:\+?\s*52[\s.()-]*(?:1[\s.()-]*)?)?(?<!\d)\(?\d(?:[\s.()-]*\d){9}(?!\d)/g, "[teléfono]")
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[correo]");
+  const domicilio = entidades?.domicilio?.trim();
+  if (domicilio && domicilio.length >= 4) {
+    const escapado = domicilio.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    limpio = limpio.replace(new RegExp(escapado, "gi"), "[domicilio]");
+  }
+  return limpio.replace(/\s{2,}/g, " ").trim();
 }
 
 export function extraerEntidadesBasicas(texto: string): EntidadesExtraidas {
